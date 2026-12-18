@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --color-shop-bg: #FFFFFF;
+  --color-shop-box: #F6F6F6;
+  --color-shop-ink: #222222;
+  --color-shop-muted: #777777;
+  --color-shop-accent: #17795E;
+  --color-shop-accent-hover: #125E49;
+}
+
+@layer base {
+  html,
+  body,
+  button,
+  input,
+  select,
+  textarea {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    color: var(--color-shop-ink);
+    background-color: var(--color-shop-bg);
+  }
+}
+
+/* Dual-thumb price slider base styling */
+.price-range-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  background: #FFFFFF;
+  border: 2px solid #17795E;
+  border-radius: 2px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.price-range-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  background: #FFFFFF;
+  border: 2px solid #17795E;
+  border-radius: 2px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+/* Horizontal category track helper */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes categoryMarquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.category-marquee-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: categoryMarquee 13s linear infinite;
+}
+
+.category-marquee-viewport:hover .category-marquee-track,
+.category-marquee-viewport:focus-within .category-marquee-track {
+  animation-play-state: paused;
+}
+
+.category-marquee-track.is-paused {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

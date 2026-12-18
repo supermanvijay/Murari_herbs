@@ -1,0 +1,6 @@
+{
+  "name": "Murari Essentials",
+  "description": "Farm-sourced organic produce, cold-pressed oils, raw wildflower honey, dry fruits, and heritage millets from Murari Essentials.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

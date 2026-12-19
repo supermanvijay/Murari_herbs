@@ -25,6 +25,7 @@ import {
   type PaymentMethod,
   type ShippingAddress,
 } from '../utils/storeLogic.ts';
+import { isSupabaseAdminConfigured } from '../lib/supabaseAdmin.ts';
 import { db } from './index.ts';
 import {
   campaignsTable,
@@ -33,6 +34,23 @@ import {
   storeSettings,
   users,
 } from './schema.ts';
+import {
+  sbCreateCustomerOrder,
+  sbDeleteAdminCampaign,
+  sbDeleteAdminProduct,
+  sbDeleteAllAdminProducts,
+  sbEnsureSeededStorefront,
+  sbGetAdminSettings,
+  sbGetAllAdminOrders,
+  sbGetOrCreateUser,
+  sbGetStorefrontData,
+  sbLookupPublicOrders,
+  sbRestoreDefaultCatalogProducts,
+  sbUpdateAdminOrderStatus,
+  sbUpdateAdminSettings,
+  sbUpsertAdminCampaign,
+  sbUpsertAdminProduct,
+} from './supabaseRepo.ts';
 
 let seedPromise: Promise<void> | null = null;
 
@@ -112,6 +130,7 @@ function toCampaignPost(row: typeof campaignsTable.$inferSelect): CampaignPost {
 }
 
 export async function ensureSeededStorefront(): Promise<void> {
+  if (isSupabaseAdminConfigured()) return sbEnsureSeededStorefront();
   if (seedPromise) return seedPromise;
 
   seedPromise = (async () => {
@@ -170,6 +189,7 @@ export async function ensureSeededStorefront(): Promise<void> {
 }
 
 export async function getOrCreateUser(uid: string, email: string) {
+  if (isSupabaseAdminConfigured()) return sbGetOrCreateUser(uid, email);
   try {
     await ensureSeededStorefront();
     const [settingsRow] = await db
@@ -209,6 +229,7 @@ export async function getStorefrontData(): Promise<{
   products: Product[];
   campaigns: CampaignPost[];
 }> {
+  if (isSupabaseAdminConfigured()) return sbGetStorefrontData();
   try {
     await ensureSeededStorefront();
 
@@ -246,6 +267,7 @@ export async function getStorefrontData(): Promise<{
 }
 
 export async function getAdminSettings(): Promise<StoreSettings> {
+  if (isSupabaseAdminConfigured()) return sbGetAdminSettings();
   try {
     await ensureSeededStorefront();
     const [row] = await db
@@ -263,6 +285,7 @@ export async function getAdminSettings(): Promise<StoreSettings> {
 export async function updateAdminSettings(
   input: Partial<StoreSettings>
 ): Promise<StoreSettings> {
+  if (isSupabaseAdminConfigured()) return sbUpdateAdminSettings(input);
   try {
     await ensureSeededStorefront();
     const current = await getAdminSettings();
@@ -382,6 +405,7 @@ export async function upsertAdminProduct(
   input: ProductUpsertInput,
   existingId?: string
 ): Promise<Product> {
+  if (isSupabaseAdminConfigured()) return sbUpsertAdminProduct(input, existingId);
   const name = String(input.name ?? '').trim();
   const sku = String(input.sku ?? '').trim().toUpperCase();
   const categoryId = input.categoryId;
@@ -499,6 +523,7 @@ export async function upsertAdminProduct(
 }
 
 export async function deleteAdminProduct(id: string): Promise<void> {
+  if (isSupabaseAdminConfigured()) return sbDeleteAdminProduct(id);
   try {
     await ensureSeededStorefront();
     const deleted = await db
@@ -518,6 +543,7 @@ export async function deleteAdminProduct(id: string): Promise<void> {
 }
 
 export async function deleteAllAdminProducts(): Promise<void> {
+  if (isSupabaseAdminConfigured()) return sbDeleteAllAdminProducts();
   try {
     await db.delete(productsTable);
   } catch (error) {
@@ -527,6 +553,7 @@ export async function deleteAllAdminProducts(): Promise<void> {
 }
 
 export async function restoreDefaultCatalogProducts(): Promise<number> {
+  if (isSupabaseAdminConfigured()) return sbRestoreDefaultCatalogProducts();
   try {
     const rows = PRODUCTS.map((p) => ({
       id: p.id,
@@ -568,6 +595,7 @@ export async function upsertAdminCampaign(
   input: Partial<CampaignPost>,
   existingId?: string
 ): Promise<CampaignPost> {
+  if (isSupabaseAdminConfigured()) return sbUpsertAdminCampaign(input, existingId);
   const title = String(input.title ?? '').trim();
   const ribbon = String(input.ribbon ?? '').trim();
   const offerTag = String(input.offerTag ?? '').trim();
@@ -649,6 +677,7 @@ export async function upsertAdminCampaign(
 }
 
 export async function deleteAdminCampaign(id: string): Promise<void> {
+  if (isSupabaseAdminConfigured()) return sbDeleteAdminCampaign(id);
   try {
     await ensureSeededStorefront();
     const deleted = await db
@@ -675,6 +704,7 @@ export interface CreateOrderPayload {
 export async function createCustomerOrder(
   payload: CreateOrderPayload
 ): Promise<OrderRecord> {
+  if (isSupabaseAdminConfigured()) return sbCreateCustomerOrder(payload);
   if (!Array.isArray(payload.items) || payload.items.length === 0) {
     throw new Error('Your cart is empty.');
   }
@@ -805,6 +835,7 @@ export async function createCustomerOrder(
 }
 
 export async function lookupPublicOrders(query: string): Promise<OrderRecord[]> {
+  if (isSupabaseAdminConfigured()) return sbLookupPublicOrders(query);
   const trimmed = query.trim();
   if (!trimmed) return [];
 
@@ -838,6 +869,7 @@ export async function lookupPublicOrders(query: string): Promise<OrderRecord[]> 
 }
 
 export async function getAllAdminOrders(): Promise<OrderRecord[]> {
+  if (isSupabaseAdminConfigured()) return sbGetAllAdminOrders();
   try {
     await ensureSeededStorefront();
     const rows = await db
@@ -855,6 +887,7 @@ export async function updateAdminOrderStatus(
   orderId: string,
   status: string
 ): Promise<OrderRecord> {
+  if (isSupabaseAdminConfigured()) return sbUpdateAdminOrderStatus(orderId, status);
   if (!ORDER_STATUS_OPTIONS.includes(status as OrderStatus)) {
     throw new Error('Invalid delivery status selected.');
   }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CATEGORIES,
+  PRODUCTS,
   type CategoryId,
   type Product,
 } from './data/catalog';
@@ -22,6 +23,11 @@ import {
   type ProductReview,
   type SortOption,
 } from './utils/storeLogic';
+import {
+  fetchPublicStorefrontFromSupabase,
+  isSupabasePublicConfigured,
+  subscribeToStorefrontChanges,
+} from './lib/supabaseClient';
 import { Navbar } from './components/Navbar';
 import { ShopTitleBanner } from './components/ShopTitleBanner';
 import { CatalogSection } from './components/CatalogSection';
@@ -77,7 +83,7 @@ function getRouteFromHash(catalog: Product[]): PageRoute {
 }
 
 export default function App() {
-  const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
+  const [catalogProducts, setCatalogProducts] = useState<Product[]>(PRODUCTS);
   const [campaigns, setCampaigns] =
     useState<CampaignPost[]>(DEFAULT_CAMPAIGNS);
   const [storeSettings, setStoreSettings] = useState<StoreSettings>(
@@ -97,8 +103,9 @@ export default function App() {
   const [selectedSubCategory, setSelectedSubCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('featured');
-  const [minPrice, setMinPrice] = useState<number>(0);
-  const [maxPrice, setMaxPrice] = useState<number>(0);
+  const initialBounds = useMemo(() => getPriceBounds(PRODUCTS), []);
+  const [minPrice, setMinPrice] = useState<number>(initialBounds.min);
+  const [maxPrice, setMaxPrice] = useState<number>(initialBounds.max);
   const [wishlistOnly, setWishlistOnly] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
@@ -119,22 +126,29 @@ export default function App() {
   );
 
   const [route, setRoute] = useState<PageRoute>(() =>
-    getRouteFromHash([])
+    getRouteFromHash(PRODUCTS)
   );
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isAccountOpen, setIsAccountOpen] = useState(false);
 
-  const refreshStorefront = useCallback(async () => {
-    try {
-      const res = await fetch('/api/storefront');
-      if (!res.ok) return;
-      const data = await res.json();
+  const applyStorefrontPayload = useCallback(
+    (data: {
+      products?: Product[];
+      campaigns?: CampaignPost[];
+      settings?: StoreSettings | null;
+    }) => {
       if (Array.isArray(data.products)) {
         setCatalogProducts(data.products);
         const nextBounds = getPriceBounds(data.products);
-        setMinPrice(nextBounds.min);
-        setMaxPrice(nextBounds.max);
+        setMinPrice((prev) =>
+          prev < nextBounds.min || prev > nextBounds.max ? nextBounds.min : prev
+        );
+        setMaxPrice((prev) =>
+          prev > nextBounds.max || prev < nextBounds.min || prev === 0
+            ? nextBounds.max
+            : prev
+        );
       }
       if (Array.isArray(data.campaigns)) {
         setCampaigns(data.campaigns);
@@ -142,13 +156,61 @@ export default function App() {
       if (data.settings) {
         setStoreSettings(data.settings);
       }
+    },
+    []
+  );
+
+  const refreshStorefront = useCallback(async () => {
+    try {
+      const res = await fetch('/api/storefront', {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        applyStorefrontPayload(data);
+        return;
+      }
     } catch {
-      // Keep current state if request fails
+      // Fall through to direct Supabase public read when API server is unavailable
     }
-  }, []);
+
+    if (isSupabasePublicConfigured()) {
+      try {
+        const sbData = await fetchPublicStorefrontFromSupabase();
+        if (sbData) {
+          applyStorefrontPayload(sbData);
+        }
+      } catch {
+        // Keep current/fallback catalog if Supabase is unreachable
+      }
+    }
+  }, [applyStorefrontPayload]);
 
   useEffect(() => {
     refreshStorefront();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        refreshStorefront();
+      }
+    };
+
+    const unsubscribeRealtime = subscribeToStorefrontChanges(() => {
+      refreshStorefront();
+    });
+
+    window.addEventListener('focus', refreshStorefront);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    const intervalId = window.setInterval(refreshStorefront, 15000);
+
+    return () => {
+      unsubscribeRealtime();
+      window.removeEventListener('focus', refreshStorefront);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.clearInterval(intervalId);
+    };
   }, [refreshStorefront]);
 
   useEffect(() => {

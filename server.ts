@@ -48,6 +48,11 @@ async function startServer() {
   // Public Storefront Payload (settings + products + campaigns)
   app.get('/api/storefront', async (_req: Request, res: Response) => {
     try {
+      res.setHeader(
+        'Cache-Control',
+        'no-store, no-cache, must-revalidate, proxy-revalidate'
+      );
+      res.setHeader('Pragma', 'no-cache');
       const data = await getStorefrontData();
       res.json(data);
     } catch (error) {

@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   Heart,
+  MessageCircle,
   Minus,
   Plus,
   ShoppingBag,
@@ -23,6 +24,7 @@ interface ProductDetailPageProps {
   wishlistIds: string[];
   reviews: ProductReview[];
   defaultReviewerName?: string;
+  whatsappNumber?: string;
   onBackToShop: () => void;
   onSelectCategory: (category: CategoryId) => void;
   onSelectProduct: (product: Product) => void;
@@ -43,6 +45,7 @@ export function ProductDetailPage({
   wishlistIds,
   reviews,
   defaultReviewerName = '',
+  whatsappNumber = '',
   onBackToShop,
   onSelectCategory,
   onSelectProduct,
@@ -50,6 +53,11 @@ export function ProductDetailPage({
   onToggleWishlist,
   onAddReview,
 }: ProductDetailPageProps) {
+  const galleryImages =
+    Array.isArray(product.images) && product.images.length > 0
+      ? product.images
+      : [product.image];
+  const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [selectedVariantId, setSelectedVariantId] = useState(
     product.variants[0].id
   );
@@ -61,6 +69,7 @@ export function ProductDetailPage({
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   useEffect(() => {
+    setSelectedImageIndex(0);
     setSelectedVariantId(product.variants[0].id);
     setQuantity(1);
     setJustAdded(false);
@@ -68,8 +77,7 @@ export function ProductDetailPage({
     setReviewAuthor(defaultReviewerName);
     setReviewComment('');
     setReviewError(null);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [product, defaultReviewerName]);
+  }, [product.id, defaultReviewerName]);
 
   const variant =
     product.variants.find((v) => v.id === selectedVariantId) ??
@@ -83,10 +91,23 @@ export function ProductDetailPage({
     .slice(0, 4);
 
   const handleConfirmAdd = () => {
+    if (!product.inStock) return;
     onAddToCart(product, variant.id, quantity);
     setJustAdded(true);
     window.setTimeout(() => setJustAdded(false), 1400);
   };
+
+  const activeImage = galleryImages[selectedImageIndex] || product.image;
+  const discountPct =
+    variant.mrp && variant.mrp > variant.price
+      ? Math.round(((variant.mrp - variant.price) / variant.mrp) * 100)
+      : 0;
+  const cleanWaDigits = whatsappNumber.replace(/\D/g, '');
+  const waHref = cleanWaDigits
+    ? `https://wa.me/${cleanWaDigits.length === 10 ? `91${cleanWaDigits}` : cleanWaDigits}?text=${encodeURIComponent(
+        `Hi Murari Essentials, I want to order:\n${quantity} × ${product.name} (${variant.label}, SKU: ${product.sku}) — ${formatINR(variant.price * quantity)}`
+      )}`
+    : '';
 
   const handleReviewSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,26 +176,66 @@ export function ProductDetailPage({
       {/* Main Product Showcase */}
       <div className="max-w-[1320px] mx-auto px-4 sm:px-8 py-8 md:py-12">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-8 lg:gap-12 items-start">
-          {/* Left: Square #F6F6F6 image container */}
-          <div className="md:col-span-5 lg:col-span-5">
+          {/* Left: Square #F6F6F6 image container + multi-image thumbnails */}
+          <div className="md:col-span-5 lg:col-span-5 space-y-3">
             <div className="relative aspect-square w-full bg-[#F6F6F6] border border-[#EAEAEA] overflow-hidden">
               <img
-                src={product.image}
+                src={activeImage}
                 alt={product.imageAlt}
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
+                className={`w-full h-full object-cover ${
+                  !product.inStock ? 'opacity-65 grayscale' : ''
+                }`}
               />
-              {product.offer !== 'Single' && (
+              {discountPct > 0 ? (
                 <span className="absolute top-3 left-3 bg-[#111111] text-white text-[11px] font-bold px-2.5 py-1 uppercase tracking-wide">
-                  {product.offer} SALE
+                  -{discountPct}% OFF
                 </span>
+              ) : (
+                product.offer !== 'Single' && (
+                  <span className="absolute top-3 left-3 bg-[#111111] text-white text-[11px] font-bold px-2.5 py-1 uppercase tracking-wide">
+                    {product.offer} SALE
+                  </span>
+                )
               )}
               {product.featured && (
                 <span className="absolute top-3 right-3 bg-[#17795E] text-white text-[11px] font-bold px-2.5 py-1 uppercase tracking-wide">
                   FEATURED
                 </span>
               )}
+              {!product.inStock && (
+                <span className="absolute inset-x-0 bottom-0 bg-[#111111]/85 text-white text-xs font-bold uppercase tracking-wider text-center py-2">
+                  Out of Stock
+                </span>
+              )}
             </div>
+
+            {galleryImages.length > 1 && (
+              <div className="grid grid-cols-5 gap-2">
+                {galleryImages.map((imgUrl, idx) => (
+                  <button
+                    key={`${imgUrl}-${idx}`}
+                    type="button"
+                    onClick={() => setSelectedImageIndex(idx)}
+                    aria-label={`View photo ${idx + 1} of ${product.name}`}
+                    className={`aspect-square bg-[#F6F6F6] border overflow-hidden cursor-pointer ${
+                      idx === selectedImageIndex
+                        ? 'border-[#17795E] ring-1 ring-[#17795E]'
+                        : 'border-[#EAEAEA] hover:border-[#999999]'
+                    }`}
+                  >
+                    <img
+                      src={imgUrl}
+                      alt=""
+                      loading="lazy"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Right: Full Product Info & Purchase Actions */}
@@ -232,6 +293,25 @@ export function ProductDetailPage({
                   {product.bv} BV
                 </span>
               )}
+              <span
+                className={`text-xs font-bold px-2 py-0.5 uppercase tracking-wide ${
+                  !product.inStock
+                    ? 'bg-red-50 text-red-700 border border-red-200'
+                    : typeof product.stockQuantity === 'number' &&
+                      product.stockQuantity > 0 &&
+                      product.stockQuantity <= 5
+                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                    : 'bg-[#F0F9F6] text-[#17795E] border border-[#CFE8DF]'
+                }`}
+              >
+                {!product.inStock
+                  ? 'Out of Stock'
+                  : typeof product.stockQuantity === 'number' &&
+                    product.stockQuantity > 0 &&
+                    product.stockQuantity <= 5
+                  ? `Only ${product.stockQuantity} Left`
+                  : 'In Stock'}
+              </span>
             </div>
 
             <p className="mt-4 text-sm text-[#777777] leading-relaxed">
@@ -304,14 +384,19 @@ export function ProductDetailPage({
 
               <button
                 type="button"
+                disabled={!product.inStock}
                 onClick={handleConfirmAdd}
-                className={`flex-1 min-w-[200px] min-h-[46px] inline-flex items-center justify-center gap-2 font-bold text-xs uppercase tracking-wide py-3 px-6 transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
-                  justAdded
+                className={`flex-1 min-w-[200px] min-h-[46px] inline-flex items-center justify-center gap-2 font-bold text-xs uppercase tracking-wide py-3 px-6 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap tabular-nums ${
+                  !product.inStock
+                    ? 'bg-[#EAEAEA] text-[#777777]'
+                    : justAdded
                     ? 'bg-[#222222] text-white'
                     : 'bg-[#17795E] hover:bg-[#125E49] text-white'
                 }`}
               >
-                {justAdded ? (
+                {!product.inStock ? (
+                  <span>Out of Stock</span>
+                ) : justAdded ? (
                   <>
                     <Check className="w-4 h-4" aria-hidden="true" />
                     <span>Added to Cart</span>
@@ -343,6 +428,20 @@ export function ProductDetailPage({
                 />
               </button>
             </div>
+
+            {waHref && product.inStock && (
+              <div className="mt-3">
+                <a
+                  href={waHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 border border-[#17795E] text-[#17795E] hover:bg-[#F0F9F6] text-xs font-bold uppercase tracking-wide transition-colors"
+                >
+                  <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                  <span>Order via WhatsApp</span>
+                </a>
+              </div>
+            )}
           </div>
         </div>
 

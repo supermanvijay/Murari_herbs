@@ -2,6 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import {
+  bulkDeleteAdminProducts,
   createCustomerOrder,
   deleteAdminCampaign,
   deleteAdminProduct,
@@ -12,16 +13,57 @@ import {
   getStorefrontData,
   lookupPublicOrders,
   restoreDefaultCatalogProducts,
+  toggleAdminProductActive,
   updateAdminOrderStatus,
   updateAdminSettings,
   upsertAdminCampaign,
   upsertAdminProduct,
 } from './src/db/storeRepo.ts';
 import {
+  isSupabaseAdminConfigured,
+  uploadStoreImage,
+} from './src/lib/supabaseAdmin.ts';
+import {
   requireAdmin,
   requireAuth,
   type AuthRequest,
 } from './src/middleware/auth.ts';
+
+function detectImageType(
+  buffer: Buffer
+): { contentType: string; ext: string } | null {
+  if (buffer.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { contentType: 'image/jpeg', ext: 'jpg' };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return { contentType: 'image/png', ext: 'png' };
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buffer[0] === 0x47 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x38
+  ) {
+    return { contentType: 'image/gif', ext: 'gif' };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { contentType: 'image/webp', ext: 'webp' };
+  }
+  return null;
+}
 
 const PORT = 3000;
 
@@ -43,16 +85,80 @@ function sendRouteError(res: Response, error: unknown, defaultStatus = 400) {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Route-scoped larger JSON parser strictly for authenticated gallery image uploads
+  app.post(
+    '/api/admin/upload-image',
+    express.json({ limit: '8mb' }),
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        if (!isSupabaseAdminConfigured()) {
+          res.status(503).json({
+            error:
+              'Supabase Storage is not configured. Please add SUPABASE_URL and SUPABASE_SECRET_KEY in Secrets.',
+          });
+          return;
+        }
+
+        const rawBase64 = String(req.body?.dataBase64 ?? '').trim();
+        const cleanedBase64 = rawBase64.includes(',')
+          ? rawBase64.split(',')[1]
+          : rawBase64;
+        if (!cleanedBase64) {
+          res.status(400).json({ error: 'No image data provided.' });
+          return;
+        }
+
+        const buffer = Buffer.from(cleanedBase64, 'base64');
+        const MAX_BYTES = 4 * 1024 * 1024;
+        if (buffer.length === 0 || buffer.length > MAX_BYTES) {
+          res.status(400).json({
+            error: 'Image must be smaller than 4 MB.',
+          });
+          return;
+        }
+
+        const detected = detectImageType(buffer);
+        if (!detected) {
+          res.status(400).json({
+            error: 'Unsupported image format. Please choose JPG, PNG, WebP, or GIF.',
+          });
+          return;
+        }
+
+        const folder =
+          req.body?.folder === 'campaigns' ? 'campaigns' : 'products';
+        const url = await uploadStoreImage(
+          buffer,
+          detected.contentType,
+          detected.ext,
+          folder
+        );
+        res.status(201).json({ url });
+      } catch (error) {
+        sendRouteError(res, error, 500);
+      }
+    }
+  );
+
   app.use(express.json({ limit: '1mb' }));
+
+  // Prevent browser/CDN caching on all API endpoints so live updates arrive immediately
+  app.use('/api', (_req, res, next) => {
+    res.setHeader(
+      'Cache-Control',
+      'no-store, no-cache, must-revalidate, proxy-revalidate'
+    );
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
 
   // Public Storefront Payload (settings + products + campaigns)
   app.get('/api/storefront', async (_req: Request, res: Response) => {
     try {
-      res.setHeader(
-        'Cache-Control',
-        'no-store, no-cache, must-revalidate, proxy-revalidate'
-      );
-      res.setHeader('Pragma', 'no-cache');
       const data = await getStorefrontData();
       res.json(data);
     } catch (error) {
@@ -116,8 +222,9 @@ async function startServer() {
     requireAdmin,
     async (_req: AuthRequest, res: Response) => {
       try {
+        res.setHeader('Cache-Control', 'no-store');
         const [storefront, fullSettings, orders] = await Promise.all([
-          getStorefrontData(),
+          getStorefrontData({ includeHidden: true }),
           getAdminSettings(),
           getAllAdminOrders(),
         ]);
@@ -156,6 +263,38 @@ async function startServer() {
       try {
         const product = await upsertAdminProduct(req.body ?? {}, req.params.id);
         res.json({ product });
+      } catch (error) {
+        sendRouteError(res, error, 400);
+      }
+    }
+  );
+
+  app.patch(
+    '/api/admin/products/:id/active',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const product = await toggleAdminProductActive(
+          req.params.id,
+          Boolean(req.body?.isActive)
+        );
+        res.json({ product });
+      } catch (error) {
+        sendRouteError(res, error, 400);
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/products/bulk-delete',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+        const count = await bulkDeleteAdminProducts(ids);
+        res.json({ ok: true, count });
       } catch (error) {
         sendRouteError(res, error, 400);
       }
@@ -297,8 +436,14 @@ async function startServer() {
   // Vite dev middleware vs Production static assets
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
+      res.setHeader(
+        'Cache-Control',
+        'no-store, no-cache, must-revalidate, proxy-revalidate'
+      );
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

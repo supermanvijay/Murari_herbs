@@ -47,6 +47,11 @@ export const ORDER_STATUS_OPTIONS = [
   'Packed at Tuni Store',
   'Out for Delivery',
   'Delivered',
+  'pending',
+  'confirmed',
+  'shipped',
+  'delivered',
+  'cancelled',
 ] as const;
 
 export type OrderStatus = (typeof ORDER_STATUS_OPTIONS)[number];
@@ -228,6 +233,11 @@ export interface ProductRowShape {
   offer: string;
   packSize: string;
   price: number;
+  discountPrice?: number;
+  stockQuantity?: number;
+  images?: string[];
+  isActive?: boolean;
+  createdAt?: string;
   bv: number;
   featured: boolean;
   inStock: boolean;
@@ -247,6 +257,24 @@ export function rowToProduct(row: ProductRowShape): Product {
       : 'Single'
   ) as OfferType;
   const offerLabel = offer === 'Single' ? 'Single Pack' : `${offer} Offer`;
+
+  const gallery =
+    Array.isArray(row.images) && row.images.filter(Boolean).length > 0
+      ? row.images.filter(Boolean)
+      : row.image
+      ? [row.image]
+      : [];
+  const primaryImage = gallery[0] || row.image;
+
+  const hasDiscount =
+    typeof row.discountPrice === 'number' &&
+    row.discountPrice > 0 &&
+    row.discountPrice < row.price;
+  const effectivePrice = hasDiscount ? row.discountPrice! : row.price;
+  const originalMrp = hasDiscount ? row.price : undefined;
+  const effectiveInStock =
+    row.inStock &&
+    (typeof row.stockQuantity !== 'number' || row.stockQuantity > 0);
 
   return {
     id: row.id,
@@ -269,14 +297,20 @@ export function rowToProduct(row: ProductRowShape): Product {
       `Pack Size: ${row.packSize} (${offerLabel})`,
       row.bv > 0 ? `Business Volume: ${row.bv} BV` : 'Official SHPL Store Supply',
     ],
-    image: row.image,
+    image: primaryImage,
+    images: gallery,
     imageAlt: row.imageAlt,
-    inStock: row.inStock,
+    inStock: effectiveInStock,
+    stockQuantity: row.stockQuantity,
+    discountPrice: hasDiscount ? row.discountPrice : undefined,
+    isActive: row.isActive !== false,
+    createdAt: row.createdAt,
     variants: [
       {
         id: `${row.sku.toLowerCase()}-default`,
         label: row.packSize,
-        price: row.price,
+        price: effectivePrice,
+        mrp: originalMrp,
       },
     ],
   };

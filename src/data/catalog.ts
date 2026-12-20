@@ -44,8 +44,13 @@ export interface Product {
   details: string;
   highlights: string[];
   image: string;
+  images?: string[];
   imageAlt: string;
   inStock: boolean;
+  stockQuantity?: number;
+  discountPrice?: number;
+  isActive?: boolean;
+  createdAt?: string;
   variants: ProductVariant[];
 }
 

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PackageX, RefreshCw } from 'lucide-react';
 import {
   CATEGORIES,
-  PRODUCTS,
   type CategoryId,
   type Product,
 } from './data/catalog';
@@ -24,9 +24,22 @@ import {
   type SortOption,
 } from './utils/storeLogic';
 import {
+  applyProductRealtimeEvent,
+  getCartItemKey,
+  reconcileCartWithCatalog,
+} from './utils/realtimeSync';
+import {
+  broadcastStorefrontUpdate,
   fetchPublicStorefrontFromSupabase,
+  forceReconnectRealtime,
   isSupabasePublicConfigured,
-  subscribeToStorefrontChanges,
+  mapRawProductRow,
+  subscribeToLocalSync,
+  subscribeToRealtimeStatus,
+  subscribeToRealtimeTable,
+  type RawProductRow,
+  type RealtimeConnectionState,
+  type RealtimeTable,
 } from './lib/supabaseClient';
 import { Navbar } from './components/Navbar';
 import { ShopTitleBanner } from './components/ShopTitleBanner';
@@ -50,7 +63,7 @@ const CUSTOMER_STORAGE_KEY = 'murari_essentials_customer_v1';
 
 type PageRoute =
   | { type: 'shop' }
-  | { type: 'product'; product: Product }
+  | { type: 'product'; productId: string; slug: string }
   | { type: 'orders' }
   | { type: 'about' }
   | { type: 'admin' };
@@ -74,7 +87,8 @@ function getRouteFromHash(catalog: Product[]): PageRoute {
     if (hash.startsWith('#product/')) {
       const slug = decodeURIComponent(hash.slice('#product/'.length));
       const found = catalog.find((p) => p.slug === slug || p.id === slug);
-      if (found) return { type: 'product', product: found };
+      if (found) return { type: 'product', productId: found.id, slug: found.slug };
+      if (slug) return { type: 'product', productId: '', slug };
     }
     return { type: 'shop' };
   } catch {
@@ -83,7 +97,7 @@ function getRouteFromHash(catalog: Product[]): PageRoute {
 }
 
 export default function App() {
-  const [catalogProducts, setCatalogProducts] = useState<Product[]>(PRODUCTS);
+  const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
   const [campaigns, setCampaigns] =
     useState<CampaignPost[]>(DEFAULT_CAMPAIGNS);
   const [storeSettings, setStoreSettings] = useState<StoreSettings>(
@@ -103,9 +117,10 @@ export default function App() {
   const [selectedSubCategory, setSelectedSubCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortOption>('featured');
-  const initialBounds = useMemo(() => getPriceBounds(PRODUCTS), []);
-  const [minPrice, setMinPrice] = useState<number>(initialBounds.min);
-  const [maxPrice, setMaxPrice] = useState<number>(initialBounds.max);
+  const [minPrice, setMinPrice] = useState<number>(0);
+  const [maxPrice, setMaxPrice] = useState<number>(0);
+  const priceBoundsInitRef = useRef(false);
+  const prevBoundsRef = useRef<{ min: number; max: number }>({ min: 0, max: 0 });
   const [wishlistOnly, setWishlistOnly] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
@@ -125,12 +140,43 @@ export default function App() {
     loadStoredJson<CustomerProfile | null>(CUSTOMER_STORAGE_KEY, null)
   );
 
-  const [route, setRoute] = useState<PageRoute>(() =>
-    getRouteFromHash(PRODUCTS)
-  );
+  const [route, setRoute] = useState<PageRoute>(() => getRouteFromHash([]));
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
+  const [hasLoadedStorefront, setHasLoadedStorefront] = useState(false);
+  const [realtimeState, setRealtimeState] =
+    useState<RealtimeConnectionState>('connecting');
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isAccountOpen, setIsAccountOpen] = useState(false);
+
+  const syncPriceBounds = useCallback((nextProducts: Product[]) => {
+    const nextBounds = getPriceBounds(nextProducts);
+    if (nextProducts.length === 0) {
+      setMinPrice(0);
+      setMaxPrice(0);
+      prevBoundsRef.current = { min: 0, max: 0 };
+      return;
+    }
+    if (!priceBoundsInitRef.current) {
+      priceBoundsInitRef.current = true;
+      prevBoundsRef.current = nextBounds;
+      setMinPrice(nextBounds.min);
+      setMaxPrice(nextBounds.max);
+      return;
+    }
+    const oldBounds = prevBoundsRef.current;
+    prevBoundsRef.current = nextBounds;
+    setMinPrice((prev) =>
+      prev <= oldBounds.min || prev < nextBounds.min || prev > nextBounds.max
+        ? nextBounds.min
+        : prev
+    );
+    setMaxPrice((prev) =>
+      prev >= oldBounds.max || prev > nextBounds.max || prev < nextBounds.min || prev === 0
+        ? nextBounds.max
+        : prev
+    );
+  }, []);
 
   const applyStorefrontPayload = useCallback(
     (data: {
@@ -140,15 +186,7 @@ export default function App() {
     }) => {
       if (Array.isArray(data.products)) {
         setCatalogProducts(data.products);
-        const nextBounds = getPriceBounds(data.products);
-        setMinPrice((prev) =>
-          prev < nextBounds.min || prev > nextBounds.max ? nextBounds.min : prev
-        );
-        setMaxPrice((prev) =>
-          prev > nextBounds.max || prev < nextBounds.min || prev === 0
-            ? nextBounds.max
-            : prev
-        );
+        syncPriceBounds(data.products);
       }
       if (Array.isArray(data.campaigns)) {
         setCampaigns(data.campaigns);
@@ -157,7 +195,7 @@ export default function App() {
         setStoreSettings(data.settings);
       }
     },
-    []
+    [syncPriceBounds]
   );
 
   const refreshStorefront = useCallback(async () => {
@@ -170,6 +208,8 @@ export default function App() {
       if (res.ok && contentType.includes('application/json')) {
         const data = await res.json();
         applyStorefrontPayload(data);
+        setIsLoadingCatalog(false);
+        setHasLoadedStorefront(true);
         return;
       }
     } catch {
@@ -181,37 +221,104 @@ export default function App() {
         const sbData = await fetchPublicStorefrontFromSupabase();
         if (sbData) {
           applyStorefrontPayload(sbData);
+          setIsLoadingCatalog(false);
+          setHasLoadedStorefront(true);
+          return;
         }
       } catch {
-        // Keep current/fallback catalog if Supabase is unreachable
+        // Keep current live state while reconnecting
       }
     }
+    setIsLoadingCatalog(false);
+    setHasLoadedStorefront(true);
   }, [applyStorefrontPayload]);
 
+  const handleAdminStorefrontUpdated = useCallback(async () => {
+    await refreshStorefront();
+    broadcastStorefrontUpdate();
+  }, [refreshStorefront]);
+
+  // Initial fetch + shared per-table Supabase Realtime channels + mobile reconnect events
   useEffect(() => {
-    refreshStorefront();
+    void refreshStorefront();
 
-    const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
-        refreshStorefront();
-      }
-    };
-
-    const unsubscribeRealtime = subscribeToStorefrontChanges(() => {
-      refreshStorefront();
+    const unsubStatus = subscribeToRealtimeStatus((state) => {
+      setRealtimeState(state);
     });
 
-    window.addEventListener('focus', refreshStorefront);
-    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-    const intervalId = window.setInterval(refreshStorefront, 15000);
+    const unsubLocal = subscribeToLocalSync(() => {
+      void refreshStorefront();
+    });
+
+    const unsubProducts = subscribeToRealtimeTable('products', (payload) => {
+      setCatalogProducts((prev) => {
+        const next = applyProductRealtimeEvent(
+          prev,
+          payload.eventType,
+          payload.new as RawProductRow | null,
+          payload.old as RawProductRow | null,
+          mapRawProductRow
+        );
+        syncPriceBounds(next);
+        return next;
+      });
+      setIsLoadingCatalog(false);
+      setHasLoadedStorefront(true);
+    });
+
+    const metaTables: RealtimeTable[] = [
+      'categories',
+      'banners',
+      'site_settings',
+      'campaigns',
+    ];
+    const unsubMeta = metaTables.map((table) =>
+      subscribeToRealtimeTable(table, () => {
+        void refreshStorefront();
+      })
+    );
+
+    const handleResume = () => {
+      forceReconnectRealtime();
+      void refreshStorefront();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
+    };
+    const handleOffline = () => {
+      setRealtimeState('reconnecting');
+    };
+
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('online', handleResume);
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      unsubscribeRealtime();
-      window.removeEventListener('focus', refreshStorefront);
-      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-      window.clearInterval(intervalId);
+      unsubStatus();
+      unsubLocal();
+      unsubProducts();
+      for (const unsub of unsubMeta) {
+        unsub();
+      }
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('online', handleResume);
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [refreshStorefront]);
+  }, [refreshStorefront, syncPriceBounds]);
+
+  // Fallback polling every 30s ONLY while realtime is disconnected
+  useEffect(() => {
+    if (realtimeState === 'connected') return;
+    const intervalId = window.setInterval(() => {
+      forceReconnectRealtime();
+      void refreshStorefront();
+    }, 30000);
+    return () => window.clearInterval(intervalId);
+  }, [realtimeState, refreshStorefront]);
 
   useEffect(() => {
     const syncFromHash = () => {
@@ -284,7 +391,7 @@ export default function App() {
 
   const handleOpenProductPage = (product: Product) => {
     navigateToRoute(
-      { type: 'product', product },
+      { type: 'product', productId: product.id, slug: product.slug },
       `#product/${encodeURIComponent(product.slug)}`
     );
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -453,10 +560,109 @@ export default function App() {
     setCart((prev) => removeCartItem(prev, productId, variantId));
   };
 
+  // Reconcile cart items against the live catalog (updates price/name/image & flags removed/out-of-stock)
+  const [priceNotices, setPriceNotices] = useState<
+    Record<string, { issue: 'price_changed'; message: string; previousPrice?: number }>
+  >({});
+
+  const reconciledCart = useMemo(
+    () => reconcileCartWithCatalog(cart, catalogProducts, hasLoadedStorefront),
+    [cart, catalogProducts, hasLoadedStorefront]
+  );
+
+  useEffect(() => {
+    if (!hasLoadedStorefront || cart.length === 0) return;
+
+    const newPriceNotices: Record<
+      string,
+      { issue: 'price_changed'; message: string; previousPrice?: number }
+    > = {};
+    for (const [key, info] of Object.entries(reconciledCart.issuesByKey)) {
+      if (info.issue === 'price_changed') {
+        newPriceNotices[key] = {
+          issue: 'price_changed',
+          message: info.message,
+          previousPrice: info.previousPrice,
+        };
+      }
+    }
+    if (Object.keys(newPriceNotices).length > 0) {
+      setPriceNotices((prev) => ({ ...prev, ...newPriceNotices }));
+    }
+
+    const changed = reconciledCart.items.some(
+      (item, idx) => item !== cart[idx]
+    );
+    if (changed) {
+      setCart(reconciledCart.items);
+    }
+  }, [hasLoadedStorefront, cart, reconciledCart.items, reconciledCart.issuesByKey]);
+
+  const effectiveCartIssues = useMemo(
+    () => ({ ...priceNotices, ...reconciledCart.issuesByKey }),
+    [priceNotices, reconciledCart.issuesByKey]
+  );
+
+  const handleRemoveUnavailableCartItems = () => {
+    setCart((prev) =>
+      prev.filter((item) => {
+        const issue =
+          reconciledCart.issuesByKey[
+            getCartItemKey(item.productId, item.variantId)
+          ]?.issue;
+        return issue !== 'removed' && issue !== 'out_of_stock';
+      })
+    );
+  };
+
   const handleOrderPlaced = (order: OrderRecord) => {
     setOrders((prev) => [order, ...prev]);
     setCart([]);
   };
+
+  const activeProduct = useMemo(() => {
+    if (route.type !== 'product') return null;
+    return (
+      catalogProducts.find(
+        (p) =>
+          (route.productId && p.id === route.productId) ||
+          (route.slug && p.slug === route.slug)
+      ) ?? null
+    );
+  }, [route, catalogProducts]);
+
+  const primaryPhone = useMemo(() => {
+    const first = (storeSettings.phones || '').split('|')[0] || '';
+    return first.replace(/\D/g, '');
+  }, [storeSettings.phones]);
+
+  // Dynamic SEO title & meta description per route
+  useEffect(() => {
+    const storeName = storeSettings.storeName || 'Murari Essentials';
+    let title = `${storeName} — ${storeSettings.tagline || 'Authorised SHPL Store'}`;
+    let description =
+      storeSettings.aboutIntro ||
+      'Genuine Ayurvedic, herbal wellness, and everyday essentials from Saarvasri Herbs Pvt. Ltd.';
+
+    if (route.type === 'product' && activeProduct) {
+      title = `${activeProduct.name} | ${storeName}`;
+      description = activeProduct.shortDescription || activeProduct.details;
+    } else if (route.type === 'about') {
+      title = `About ${storeName} — Saarvasri Herbs Pvt. Ltd.`;
+    } else if (route.type === 'orders') {
+      title = `Track Order | ${storeName}`;
+    } else if (route.type === 'admin') {
+      title = `Admin Panel | ${storeName}`;
+    }
+
+    document.title = title;
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc) metaDesc.setAttribute('content', description);
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.setAttribute('content', title);
+    const ogDesc = document.querySelector('meta[property="og:description"]');
+    if (ogDesc) ogDesc.setAttribute('content', description);
+  }, [route, activeProduct, storeSettings]);
 
   const activeCategoryLabel =
     selectedCategory === 'all'
@@ -492,14 +698,15 @@ export default function App() {
       />
 
       <main className="flex-1">
-        {route.type === 'product' && (
+        {route.type === 'product' && activeProduct && (
           <ProductDetailPage
-            product={route.product}
+            product={activeProduct}
             allProducts={catalogProducts}
-            isWishlisted={wishlistIds.includes(route.product.id)}
+            isWishlisted={wishlistIds.includes(activeProduct.id)}
             wishlistIds={wishlistIds}
             reviews={reviews}
             defaultReviewerName={customer?.name ?? ''}
+            whatsappNumber={primaryPhone}
             onBackToShop={() => handleBackToShop('shop')}
             onSelectCategory={handleSelectCategory}
             onSelectProduct={handleOpenProductPage}
@@ -507,6 +714,47 @@ export default function App() {
             onToggleWishlist={handleToggleWishlist}
             onAddReview={handleAddReview}
           />
+        )}
+
+        {route.type === 'product' && !activeProduct && !hasLoadedStorefront && (
+          <div className="max-w-4xl mx-auto px-4 py-16 animate-pulse">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+              <div className="aspect-square bg-[#EAEAEA]" />
+              <div className="space-y-4 py-4">
+                <div className="h-5 w-1/3 bg-[#EAEAEA]" />
+                <div className="h-8 w-3/4 bg-[#EAEAEA]" />
+                <div className="h-6 w-1/4 bg-[#EAEAEA]" />
+                <div className="h-20 w-full bg-[#EAEAEA]" />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {route.type === 'product' && !activeProduct && hasLoadedStorefront && (
+          <section
+            data-testid="product-unavailable"
+            className="max-w-xl mx-auto px-4 py-20 text-center"
+          >
+            <div className="bg-white border border-[#EAEAEA] p-10 space-y-4">
+              <div className="w-12 h-12 mx-auto rounded-full bg-[#F6F6F6] flex items-center justify-center">
+                <PackageX className="w-6 h-6 text-[#777777]" aria-hidden="true" />
+              </div>
+              <h1 className="text-xl font-bold text-[#222222]">
+                This product is no longer available
+              </h1>
+              <p className="text-sm text-[#777777] leading-relaxed">
+                This item may have been removed or temporarily hidden from our
+                catalog. Browse our live store to explore available essentials.
+              </p>
+              <button
+                type="button"
+                onClick={() => handleBackToShop('shop')}
+                className="inline-flex items-center justify-center bg-[#17795E] hover:bg-[#125E49] text-white text-xs font-bold uppercase tracking-wider px-6 py-3 cursor-pointer"
+              >
+                Back to Shop
+              </button>
+            </div>
+          </section>
         )}
 
         {route.type === 'orders' && (
@@ -532,7 +780,7 @@ export default function App() {
         {route.type === 'admin' && (
           <AdminPage
             onBackToShop={() => handleBackToShop('shop')}
-            onStorefrontUpdated={refreshStorefront}
+            onStorefrontUpdated={handleAdminStorefrontUpdated}
           />
         )}
 
@@ -574,6 +822,7 @@ export default function App() {
               mobileFiltersOpen={mobileFiltersOpen}
               onOpenMobileFilters={() => setMobileFiltersOpen(true)}
               onCloseMobileFilters={() => setMobileFiltersOpen(false)}
+              isLoading={isLoadingCatalog}
             />
 
             <EditorialAdSection
@@ -611,11 +860,15 @@ export default function App() {
       <CartDrawer
         isOpen={isCartOpen}
         onClose={() => setIsCartOpen(false)}
-        cart={cart}
+        cart={reconciledCart.items}
+        cartIssues={effectiveCartIssues}
+        hasBlockingIssues={reconciledCart.hasBlockingIssues}
+        onRemoveUnavailable={handleRemoveUnavailableCartItems}
         settings={storeSettings}
         onUpdateQuantity={handleUpdateQuantity}
         onRemoveItem={handleRemoveItem}
         onCheckout={() => {
+          if (reconciledCart.hasBlockingIssues) return;
           setIsCartOpen(false);
           setIsCheckoutOpen(true);
         }}
@@ -624,10 +877,15 @@ export default function App() {
       <CheckoutModal
         isOpen={isCheckoutOpen}
         onClose={() => setIsCheckoutOpen(false)}
-        cart={cart}
+        cart={reconciledCart.items}
+        cartIssues={effectiveCartIssues}
+        hasBlockingIssues={reconciledCart.hasBlockingIssues}
         customer={customer}
         settings={storeSettings}
-        onOrderPlaced={handleOrderPlaced}
+        onOrderPlaced={(order) => {
+          setPriceNotices({});
+          handleOrderPlaced(order);
+        }}
         onOpenOrderTracker={handleOpenOrdersPage}
       />
 
@@ -649,6 +907,18 @@ export default function App() {
         }}
         onOpenOrders={handleOpenOrdersPage}
       />
+
+      {hasLoadedStorefront && realtimeState === 'reconnecting' && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="reconnecting-indicator"
+          className="fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 bg-[#222222] text-white text-xs font-medium px-3.5 py-2 shadow-lg border border-white/10"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-300" aria-hidden="true" />
+          <span>Reconnecting...</span>
+        </div>
+      )}
     </div>
   );
 }

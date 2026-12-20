@@ -41,6 +41,12 @@ interface DbProductRow {
   offer: string;
   pack_size: string;
   price: number;
+  discount_price?: number | null;
+  stock_quantity?: number | null;
+  images?: string[] | null;
+  is_active?: boolean | null;
+  is_featured?: boolean | null;
+  created_at?: string | null;
   bv: number;
   featured: boolean;
   in_stock: boolean;
@@ -48,6 +54,7 @@ interface DbProductRow {
   image_alt: string;
   short_description: string;
   details: string;
+  description?: string | null;
 }
 
 interface DbSettingsRow {
@@ -104,7 +111,53 @@ interface DbOrderRow {
   totals: Omit<OrderRecord['totals'], 'appliedPromoCode'>;
 }
 
+function isMissingColumnError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST204' ||
+    error.code === '42703' ||
+    /column .* does not exist/i.test(error.message ?? '') ||
+    /could not find the .* column/i.test(error.message ?? '')
+  );
+}
+
+function sortProductsForStorefront(products: Product[]): Product[] {
+  const SEEDED_SL_MAX = 324;
+  return [...products].sort((a, b) => {
+    const aIsNew = a.slNo > SEEDED_SL_MAX;
+    const bIsNew = b.slNo > SEEDED_SL_MAX;
+    if (aIsNew && !bIsNew) return -1;
+    if (!aIsNew && bIsNew) return 1;
+    if (aIsNew && bIsNew) {
+      if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+        return b.createdAt.localeCompare(a.createdAt);
+      }
+      return b.slNo - a.slNo;
+    }
+    return a.slNo - b.slNo;
+  });
+}
+
 function mapProductRow(row: DbProductRow): Product {
+  const images =
+    Array.isArray(row.images) && row.images.filter(Boolean).length > 0
+      ? row.images.filter(Boolean)
+      : row.image
+      ? [row.image]
+      : [];
+  const stockQty =
+    typeof row.stock_quantity === 'number' && Number.isFinite(row.stock_quantity)
+      ? row.stock_quantity
+      : undefined;
+  const effectiveInStock =
+    row.in_stock && (stockQty === undefined || stockQty > 0);
+  const discountPrice =
+    typeof row.discount_price === 'number' &&
+    row.discount_price > 0 &&
+    row.discount_price < row.price
+      ? row.discount_price
+      : undefined;
+
   return rowToProduct({
     id: row.id,
     slNo: row.sl_no,
@@ -117,13 +170,18 @@ function mapProductRow(row: DbProductRow): Product {
     offer: row.offer,
     packSize: row.pack_size,
     price: row.price,
+    discountPrice,
+    stockQuantity: stockQty,
+    images,
+    isActive: row.is_active !== false,
+    createdAt: row.created_at ?? undefined,
     bv: row.bv,
-    featured: row.featured,
-    inStock: row.in_stock,
-    image: row.image,
+    featured: Boolean(row.is_featured ?? row.featured),
+    inStock: effectiveInStock,
+    image: images[0] || row.image,
     imageAlt: row.image_alt,
     shortDescription: row.short_description,
-    details: row.details,
+    details: row.description || row.details,
   });
 }
 
@@ -304,7 +362,9 @@ export async function sbGetOrCreateUser(uid: string, email: string) {
   return upserted;
 }
 
-export async function sbGetStorefrontData(): Promise<{
+export async function sbGetStorefrontData(options?: {
+  includeHidden?: boolean;
+}): Promise<{
   settings: StoreSettings;
   products: Product[];
   campaigns: CampaignPost[];
@@ -328,9 +388,13 @@ export async function sbGetStorefrontData(): Promise<{
       ? mapSettingsRow(settingsRow)
       : DEFAULT_STORE_SETTINGS;
 
+    const mappedProducts = ((productsRes.data as DbProductRow[]) ?? [])
+      .filter((row) => options?.includeHidden || row.is_active !== false)
+      .map(mapProductRow);
+
     return {
       settings: { ...settings, adminEmails: [] },
-      products: ((productsRes.data as DbProductRow[]) ?? []).map(mapProductRow),
+      products: sortProductsForStorefront(mappedProducts),
       campaigns: ((campaignsRes.data as DbCampaignRow[]) ?? []).map(mapCampaignRow),
     };
   } catch (error) {
@@ -465,7 +529,11 @@ export async function sbUpsertAdminProduct(
       : 'Single';
   const price = Math.round(Number(input.price));
   const bv = Math.max(0, Math.round(Number(input.bv) || 0));
-  const image = String(input.image ?? '').trim();
+  const rawImages = Array.isArray(input.images)
+    ? input.images.map((u) => String(u ?? '').trim()).filter(Boolean)
+    : [];
+  const cleanImages = rawImages.length > 0 ? rawImages : [String(input.image ?? '').trim()].filter(Boolean);
+  const image = cleanImages[0] ?? '';
 
   if (name.length < 2) throw new Error('Product name must be at least 2 characters.');
   if (sku.length < 2) throw new Error('SKU is required.');
@@ -476,9 +544,39 @@ export async function sbUpsertAdminProduct(
   if (!Number.isFinite(price) || price <= 0 || price > 500000) {
     throw new Error('Price must be between ₹1 and ₹5,00,000.');
   }
-  if (!isSafeMediaUrl(image)) {
-    throw new Error('Please choose a valid image preset or https:// image URL.');
+  if (cleanImages.length === 0 || cleanImages.some((u) => !isSafeMediaUrl(u))) {
+    throw new Error('Please upload a valid photo from your gallery or provide an https:// image link.');
   }
+
+  let discountPrice: number | null = null;
+  if (
+    input.discountPrice !== undefined &&
+    input.discountPrice !== null &&
+    String(input.discountPrice).trim() !== ''
+  ) {
+    const parsedDiscount = Math.round(Number(input.discountPrice));
+    if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0 || parsedDiscount >= price) {
+      throw new Error('Discount price must be less than the regular price.');
+    }
+    discountPrice = parsedDiscount > 0 ? parsedDiscount : null;
+  }
+
+  let stockQuantity: number | null = null;
+  if (
+    input.stockQuantity !== undefined &&
+    input.stockQuantity !== null &&
+    String(input.stockQuantity).trim() !== ''
+  ) {
+    const parsedStock = Math.round(Number(input.stockQuantity));
+    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+      throw new Error('Stock quantity cannot be negative.');
+    }
+    stockQuantity = parsedStock;
+  }
+
+  const isActive = input.isActive !== false;
+  const effectiveInStock =
+    input.inStock !== false && (stockQuantity === null || stockQuantity > 0);
 
   const categoryLabel = CATEGORY_LABELS_MAP[categoryId];
   const offerLabel = offer === 'Single' ? 'Single Pack' : `${offer} Offer`;
@@ -494,31 +592,59 @@ export async function sbUpsertAdminProduct(
   await sbEnsureSeededStorefront();
   const supabase = getSupabaseAdmin();
 
+  const corePayload = {
+    sku,
+    slug,
+    name,
+    category_id: categoryId,
+    category_label: categoryLabel,
+    sub_category: subCategory,
+    offer,
+    pack_size: packSize,
+    price,
+    bv,
+    featured: Boolean(input.featured),
+    in_stock: effectiveInStock,
+    image,
+    image_alt: imageAlt,
+    short_description: shortDescription,
+    details,
+  };
+
+  const extendedPayload = {
+    ...corePayload,
+    discount_price: discountPrice,
+    stock_quantity: stockQuantity,
+    images: cleanImages,
+    is_active: isActive,
+    is_featured: Boolean(input.featured),
+    description: details,
+  };
+
   if (existingId) {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('products')
       .update({
-        sku,
-        slug,
-        name,
-        category_id: categoryId,
-        category_label: categoryLabel,
-        sub_category: subCategory,
-        offer,
-        pack_size: packSize,
-        price,
-        bv,
-        featured: Boolean(input.featured),
-        in_stock: input.inStock !== false,
-        image,
-        image_alt: imageAlt,
-        short_description: shortDescription,
-        details,
+        ...extendedPayload,
         updated_at: new Date().toISOString(),
       })
       .eq('id', existingId)
       .select('*')
       .maybeSingle();
+
+    if (error && isMissingColumnError(error)) {
+      const retry = await supabase
+        .from('products')
+        .update({
+          ...corePayload,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', existingId)
+        .select('*')
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (error.code === '23505') {
@@ -535,36 +661,35 @@ export async function sbUpsertAdminProduct(
     .select('sl_no')
     .order('sl_no', { ascending: false })
     .limit(1);
-  const nextSlNo = Number(maxRows?.[0]?.sl_no ?? 0) + 1;
+  const nextSlNo = Math.max(324, Number(maxRows?.[0]?.sl_no ?? 0)) + 1;
   const newId =
     input.id && /^[a-z0-9-]+$/i.test(input.id)
       ? input.id
       : `shpl-${sku.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
 
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('products')
     .insert({
       id: newId,
       sl_no: nextSlNo,
-      sku,
-      slug,
-      name,
-      category_id: categoryId,
-      category_label: categoryLabel,
-      sub_category: subCategory,
-      offer,
-      pack_size: packSize,
-      price,
-      bv,
-      featured: Boolean(input.featured),
-      in_stock: input.inStock !== false,
-      image,
-      image_alt: imageAlt,
-      short_description: shortDescription,
-      details,
+      ...extendedPayload,
     })
     .select('*')
     .single();
+
+  if (error && isMissingColumnError(error)) {
+    const retry = await supabase
+      .from('products')
+      .insert({
+        id: newId,
+        sl_no: nextSlNo,
+        ...corePayload,
+      })
+      .select('*')
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error) {
     if (error.code === '23505') {
@@ -573,6 +698,31 @@ export async function sbUpsertAdminProduct(
     console.error('Supabase error in sbUpsertAdminProduct:', error);
     throw new Error('Failed to save product.', { cause: error });
   }
+  return mapProductRow(data as DbProductRow);
+}
+
+export async function sbToggleAdminProductActive(
+  id: string,
+  isActive: boolean
+): Promise<Product> {
+  await sbEnsureSeededStorefront();
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from('products')
+    .update({ is_active: Boolean(isActive), updated_at: new Date().toISOString() })
+    .eq('id', id)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    if (isMissingColumnError(error)) {
+      throw new Error(
+        'Please run supabase/live_sync_schema.sql in Supabase SQL Editor to enable hiding/showing products.'
+      );
+    }
+    throw new Error('Failed to update product visibility.', { cause: error });
+  }
+  if (!data) throw new Error('Product not found.');
   return mapProductRow(data as DbProductRow);
 }
 
@@ -590,6 +740,24 @@ export async function sbDeleteAdminProduct(id: string): Promise<void> {
   if (!data || data.length === 0) {
     throw new Error('Product not found.');
   }
+}
+
+export async function sbBulkDeleteAdminProducts(ids: string[]): Promise<number> {
+  const cleanIds = Array.from(
+    new Set(ids.map((id) => String(id ?? '').trim()).filter(Boolean))
+  );
+  if (cleanIds.length === 0) return 0;
+  await sbEnsureSeededStorefront();
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from('products')
+    .delete()
+    .in('id', cleanIds)
+    .select('id');
+  if (error) {
+    throw new Error('Failed to delete selected products.', { cause: error });
+  }
+  return data?.length ?? 0;
 }
 
 export async function sbDeleteAllAdminProducts(): Promise<void> {
@@ -759,18 +927,24 @@ export async function sbCreateCustomerOrder(
     if (!dbProd) {
       throw new Error('One or more items in your cart are no longer available.');
     }
-    if (!dbProd.in_stock) {
+    if (!dbProd.in_stock || dbProd.is_active === false || (typeof dbProd.stock_quantity === 'number' && dbProd.stock_quantity <= 0)) {
       throw new Error(`${dbProd.name} is currently out of stock.`);
     }
+    const effectivePrice =
+      typeof dbProd.discount_price === 'number' &&
+      dbProd.discount_price > 0 &&
+      dbProd.discount_price < dbProd.price
+        ? dbProd.discount_price
+        : dbProd.price;
     verifiedCart.push({
       productId: dbProd.id,
       variantId: `${dbProd.sku.toLowerCase()}-default`,
       sku: dbProd.sku,
       name: dbProd.name,
       variantLabel: dbProd.pack_size,
-      unitPrice: dbProd.price,
+      unitPrice: effectivePrice,
       bv: dbProd.bv,
-      image: dbProd.image,
+      image: (Array.isArray(dbProd.images) && dbProd.images[0]) || dbProd.image,
       quantity: qty,
     });
   }

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CreditCard,
   MapPin,
+  MessageCircle,
   PackageCheck,
   Smartphone,
   Truck,
@@ -23,12 +24,18 @@ import {
   type PaymentMethod,
   type ShippingAddress,
 } from '../utils/storeLogic';
+import {
+  getCartItemKey,
+  type ReconciledCartResult,
+} from '../utils/realtimeSync';
 import type { CustomerProfile } from './AccountModal';
 
 interface CheckoutModalProps {
   isOpen: boolean;
   onClose: () => void;
   cart: CartItem[];
+  cartIssues?: ReconciledCartResult['issuesByKey'];
+  hasBlockingIssues?: boolean;
   customer?: CustomerProfile | null;
   settings?: StoreSettings;
   onOrderPlaced: (order: OrderRecord) => void;
@@ -77,6 +84,8 @@ export function CheckoutModal({
   isOpen,
   onClose,
   cart,
+  cartIssues = {},
+  hasBlockingIssues = false,
   customer,
   settings = DEFAULT_STORE_SETTINGS,
   onOrderPlaced,
@@ -128,6 +137,24 @@ export function CheckoutModal({
   const totals = calculateOrderTotals(cart, appliedPromo, paymentMethod, settings);
   const availablePromoKeys = Object.keys(settings.promoCodes ?? {});
 
+  const storeWaDigits = ((settings.phones || '').split('|')[0] || '').replace(/\D/g, '');
+  const buildWhatsappHref = (
+    items: CartItem[],
+    orderTotal: number,
+    orderId?: string
+  ) => {
+    if (!storeWaDigits) return '';
+    const phone = storeWaDigits.length === 10 ? `91${storeWaDigits}` : storeWaDigits;
+    const lines = items.map(
+      (i) => `• ${i.quantity} × ${i.name} (${i.variantLabel}) — ${formatINR(i.unitPrice * i.quantity)}`
+    );
+    const header = orderId
+      ? `Hi ${settings.storeName}, I placed Order #${orderId}:`
+      : `Hi ${settings.storeName}, I want to place an order:`;
+    const body = `${header}\n${lines.join('\n')}\nTotal: ${formatINR(orderTotal)}\nName: ${address.fullName}\nPhone: ${address.phone}\nAddress: ${address.addressLine}, ${address.city}, ${address.state} - ${address.postalCode}`;
+    return `https://wa.me/${phone}?text=${encodeURIComponent(body)}`;
+  };
+
   const handleContinueToPayment = (e: React.FormEvent) => {
     e.preventDefault();
     const validation = validateShippingAddress(address);
@@ -160,6 +187,12 @@ export function CheckoutModal({
 
   const handlePlaceOrder = async () => {
     if (submitting) return;
+    if (hasBlockingIssues) {
+      setSubmitError(
+        'One or more items in your cart became unavailable or out of stock. Please close checkout and remove them from your cart.'
+      );
+      return;
+    }
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -443,19 +476,38 @@ export function CheckoutModal({
                     Cart Summary ({totals.itemCount})
                   </h3>
                   <ul className="mt-3 space-y-2.5 max-h-52 overflow-y-auto">
-                    {cart.map((item) => (
-                      <li
-                        key={`${item.productId}-${item.variantId}`}
-                        className="flex items-center justify-between gap-2 text-xs"
-                      >
-                        <span className="text-[#222222] truncate">
-                          {item.quantity} × {item.name} ({item.variantLabel})
-                        </span>
-                        <span className="font-bold tabular-nums text-[#222222] shrink-0">
-                          {formatINR(item.unitPrice * item.quantity)}
-                        </span>
-                      </li>
-                    ))}
+                    {cart.map((item) => {
+                      const issue =
+                        cartIssues[
+                          getCartItemKey(item.productId, item.variantId)
+                        ];
+                      return (
+                        <li
+                          key={`${item.productId}-${item.variantId}`}
+                          className="text-xs space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[#222222] truncate">
+                              {item.quantity} × {item.name} ({item.variantLabel})
+                            </span>
+                            <span className="font-bold tabular-nums text-[#222222] shrink-0">
+                              {formatINR(item.unitPrice * item.quantity)}
+                            </span>
+                          </div>
+                          {issue && (
+                            <p
+                              className={`text-[11px] font-medium ${
+                                issue.issue === 'price_changed'
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {issue.message}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
 
@@ -480,9 +532,15 @@ export function CheckoutModal({
                       {formatINR(totals.total)}
                     </span>
                   </div>
+                  {hasBlockingIssues && (
+                    <p className="text-xs text-red-700 bg-red-50 border border-red-200 px-2.5 py-2">
+                      Remove unavailable items from your cart before continuing.
+                    </p>
+                  )}
                   <button
                     type="submit"
-                    className="w-full mt-3 bg-[#17795E] hover:bg-[#125E49] text-white font-bold text-xs tracking-wider uppercase py-3.5 px-4 transition-colors cursor-pointer"
+                    disabled={hasBlockingIssues}
+                    className="w-full mt-3 bg-[#17795E] hover:bg-[#125E49] disabled:bg-[#CCCCCC] disabled:cursor-not-allowed text-white font-bold text-xs tracking-wider uppercase py-3.5 px-4 transition-colors cursor-pointer"
                   >
                     Continue to Payment
                   </button>
@@ -713,14 +771,25 @@ export function CheckoutModal({
                   )}
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={submitting || hasBlockingIssues}
                     onClick={handlePlaceOrder}
-                    className="w-full bg-[#17795E] hover:bg-[#125E49] disabled:opacity-60 text-white font-bold text-xs tracking-wider uppercase py-3.5 px-4 transition-colors cursor-pointer tabular-nums"
+                    className="w-full bg-[#17795E] hover:bg-[#125E49] disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs tracking-wider uppercase py-3.5 px-4 transition-colors cursor-pointer tabular-nums"
                   >
                     {submitting
                       ? 'Confirming Order...'
                       : `Place Order — ${formatINR(totals.total)}`}
                   </button>
+                  {storeWaDigits && (
+                    <a
+                      href={buildWhatsappHref(cart, totals.total)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full inline-flex items-center justify-center gap-1.5 border border-[#17795E] text-[#17795E] hover:bg-[#F0F9F6] font-bold text-xs uppercase tracking-wider py-2.5 px-4 transition-colors"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Order via WhatsApp</span>
+                    </a>
+                  )}
                   <button
                     type="button"
                     disabled={submitting}
@@ -820,6 +889,21 @@ export function CheckoutModal({
               </div>
 
               <div className="flex flex-wrap items-center justify-center gap-3">
+                {storeWaDigits && (
+                  <a
+                    href={buildWhatsappHref(
+                      confirmedOrder.items,
+                      confirmedOrder.totals.total,
+                      confirmedOrder.orderId
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 border border-[#17795E] text-[#17795E] hover:bg-[#F0F9F6] text-xs font-bold uppercase tracking-wide px-5 py-3"
+                  >
+                    <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                    <span>Send on WhatsApp</span>
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => {

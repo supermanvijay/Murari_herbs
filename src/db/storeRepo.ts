@@ -35,6 +35,7 @@ import {
   users,
 } from './schema.ts';
 import {
+  sbBulkDeleteAdminProducts,
   sbCreateCustomerOrder,
   sbDeleteAdminCampaign,
   sbDeleteAdminProduct,
@@ -46,6 +47,7 @@ import {
   sbGetStorefrontData,
   sbLookupPublicOrders,
   sbRestoreDefaultCatalogProducts,
+  sbToggleAdminProductActive,
   sbUpdateAdminOrderStatus,
   sbUpdateAdminSettings,
   sbUpsertAdminCampaign,
@@ -224,12 +226,14 @@ export async function getOrCreateUser(uid: string, email: string) {
   }
 }
 
-export async function getStorefrontData(): Promise<{
+export async function getStorefrontData(options?: {
+  includeHidden?: boolean;
+}): Promise<{
   settings: StoreSettings;
   products: Product[];
   campaigns: CampaignPost[];
 }> {
-  if (isSupabaseAdminConfigured()) return sbGetStorefrontData();
+  if (isSupabaseAdminConfigured()) return sbGetStorefrontData(options);
   try {
     await ensureSeededStorefront();
 
@@ -392,10 +396,14 @@ export interface ProductUpsertInput {
   packSize: string;
   offer: OfferType;
   price: number;
+  discountPrice?: number | null;
+  stockQuantity?: number | null;
   bv: number;
   featured: boolean;
   inStock: boolean;
+  isActive?: boolean;
   image: string;
+  images?: string[];
   imageAlt?: string;
   shortDescription?: string;
   details?: string;
@@ -519,6 +527,33 @@ export async function upsertAdminProduct(
       throw error;
     }
     throw new Error('Failed to save product.', { cause: error });
+  }
+}
+
+export async function toggleAdminProductActive(
+  id: string,
+  isActive: boolean
+): Promise<Product> {
+  if (isSupabaseAdminConfigured()) return sbToggleAdminProductActive(id, isActive);
+  throw new Error('Product visibility toggle requires Supabase.');
+}
+
+export async function bulkDeleteAdminProducts(ids: string[]): Promise<number> {
+  if (isSupabaseAdminConfigured()) return sbBulkDeleteAdminProducts(ids);
+  const cleanIds = Array.from(
+    new Set(ids.map((id) => String(id ?? '').trim()).filter(Boolean))
+  );
+  if (cleanIds.length === 0) return 0;
+  try {
+    await ensureSeededStorefront();
+    const deleted = await db
+      .delete(productsTable)
+      .where(inArray(productsTable.id, cleanIds))
+      .returning({ id: productsTable.id });
+    return deleted.length;
+  } catch (error) {
+    console.error('Database error in bulkDeleteAdminProducts:', error);
+    throw new Error('Failed to delete selected products.', { cause: error });
   }
 }
 

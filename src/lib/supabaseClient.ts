@@ -1,4 +1,9 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  createClient,
+  type RealtimeChannel,
+  type RealtimePostgresChangesPayload,
+  type SupabaseClient,
+} from '@supabase/supabase-js';
 import type { CategoryId, Product } from '../data/catalog';
 import {
   DEFAULT_STORE_SETTINGS,
@@ -7,6 +12,10 @@ import {
   type PromoCodeRule,
   type StoreSettings,
 } from '../data/storeDefaults';
+import {
+  sortProductsNewestFirst,
+  type RealtimeEventType,
+} from '../utils/realtimeSync';
 
 function normalizeSupabaseUrl(raw: string | undefined): string {
   if (!raw) return '';
@@ -21,6 +30,71 @@ const supabasePublishableKey = (
 ).trim();
 
 let cachedClient: SupabaseClient | null = null;
+const SYNC_CHANNEL_NAME = 'murari_essentials_live_sync';
+
+export type RealtimeTable =
+  | 'products'
+  | 'categories'
+  | 'banners'
+  | 'site_settings'
+  | 'campaigns';
+
+export type RealtimeConnectionState = 'connecting' | 'connected' | 'reconnecting';
+
+export interface RealtimeTablePayload<TRow = Record<string, unknown>> {
+  table: RealtimeTable;
+  eventType: RealtimeEventType;
+  new: TRow | null;
+  old: TRow | null;
+}
+
+type TableListener = (payload: RealtimeTablePayload<Record<string, unknown>>) => void;
+type StatusListener = (state: RealtimeConnectionState) => void;
+
+interface ManagedChannel {
+  channel: RealtimeChannel;
+  listeners: Set<TableListener>;
+  status: string;
+  intentionalClose: boolean;
+  retryCount: number;
+  reconnectTimer: number | null;
+}
+
+const managedChannels = new Map<RealtimeTable, ManagedChannel>();
+const statusListeners = new Set<StatusListener>();
+let lastBroadcastState: RealtimeConnectionState = 'connecting';
+
+function computeConnectionState(): RealtimeConnectionState {
+  if (!isSupabasePublicConfigured()) return 'connected';
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'reconnecting';
+  }
+  const entries = Array.from(managedChannels.values());
+  if (entries.length === 0) return 'connecting';
+  if (entries.some((e) => e.status === 'CHANNEL_ERROR' || e.status === 'TIMED_OUT' || e.status === 'CLOSED')) {
+    return 'reconnecting';
+  }
+  if (entries.every((e) => e.status === 'SUBSCRIBED')) {
+    return 'connected';
+  }
+  return lastBroadcastState === 'reconnecting' ? 'reconnecting' : 'connecting';
+}
+
+function emitConnectionState(): void {
+  const next = computeConnectionState();
+  lastBroadcastState = next;
+  for (const listener of statusListeners) {
+    listener(next);
+  }
+}
+
+export function subscribeToRealtimeStatus(listener: StatusListener): () => void {
+  statusListeners.add(listener);
+  listener(computeConnectionState());
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
 
 export function isSupabasePublicConfigured(): boolean {
   return Boolean(supabaseUrl && supabasePublishableKey);
@@ -31,16 +105,48 @@ export function getSupabaseClient(): SupabaseClient | null {
   if (!cachedClient) {
     cachedClient = createClient(supabaseUrl, supabasePublishableKey, {
       auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+      },
+      realtime: {
+        params: {
+          eventsPerSecond: 10,
+        },
       },
     });
   }
   return cachedClient;
 }
 
-interface RawProductRow {
+export function broadcastStorefrontUpdate(): void {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      ch.postMessage({ type: 'storefront_updated', at: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // Ignore BroadcastChannel errors in restricted browsers
+  }
+}
+
+export function subscribeToLocalSync(onUpdate: () => void): () => void {
+  try {
+    if (typeof BroadcastChannel === 'undefined') return () => {};
+    const ch = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    ch.onmessage = (event) => {
+      if (event.data?.type === 'storefront_updated') {
+        onUpdate();
+      }
+    };
+    return () => ch.close();
+  } catch {
+    return () => {};
+  }
+}
+
+export interface RawProductRow {
   id: string;
   sl_no: number;
   sku: string;
@@ -52,6 +158,12 @@ interface RawProductRow {
   offer: string;
   pack_size: string;
   price: number;
+  discount_price?: number | null;
+  stock_quantity?: number | null;
+  images?: string[] | null;
+  is_active?: boolean | null;
+  is_featured?: boolean | null;
+  created_at?: string | null;
   bv: number;
   featured: boolean;
   in_stock: boolean;
@@ -59,6 +171,46 @@ interface RawProductRow {
   image_alt: string;
   short_description: string;
   details: string;
+  description?: string | null;
+}
+
+export function mapRawProductRow(row: RawProductRow): Product {
+  const gallery = Array.isArray(row.images) ? row.images.filter(Boolean) : [];
+  return rowToProduct({
+    id: row.id,
+    slNo: Number(row.sl_no ?? 0),
+    sku: row.sku ?? '',
+    slug: row.slug ?? row.id,
+    name: row.name ?? '',
+    categoryId: row.category_id ?? 'wellness',
+    categoryLabel: row.category_label ?? 'Health & Wellness',
+    subCategory: row.sub_category ?? 'General',
+    offer: row.offer ?? 'Single',
+    packSize: row.pack_size ?? '1pc',
+    price: Number(row.price ?? 0),
+    discountPrice:
+      row.discount_price === null || row.discount_price === undefined
+        ? undefined
+        : Number(row.discount_price),
+    stockQuantity:
+      row.stock_quantity === null || row.stock_quantity === undefined
+        ? undefined
+        : Number(row.stock_quantity),
+    images: gallery.length > 0 ? gallery : undefined,
+    isActive: row.is_active ?? true,
+    createdAt: row.created_at ?? undefined,
+    bv: Number(row.bv ?? 0),
+    featured: Boolean(row.is_featured ?? row.featured),
+    inStock:
+      Boolean(row.in_stock ?? true) &&
+      (row.stock_quantity === null ||
+        row.stock_quantity === undefined ||
+        Number(row.stock_quantity) > 0),
+    image: gallery[0] || row.image || '',
+    imageAlt: row.image_alt || row.name || '',
+    shortDescription: row.short_description || row.name || '',
+    details: row.description || row.details || row.short_description || '',
+  });
 }
 
 interface RawCampaignRow {
@@ -114,27 +266,10 @@ export async function fetchPublicStorefrontFromSupabase(): Promise<{
   }
 
   const products: Product[] = Array.isArray(productsRes.data)
-    ? (productsRes.data as RawProductRow[]).map((row) =>
-        rowToProduct({
-          id: row.id,
-          slNo: row.sl_no,
-          sku: row.sku,
-          slug: row.slug,
-          name: row.name,
-          categoryId: row.category_id,
-          categoryLabel: row.category_label,
-          subCategory: row.sub_category,
-          offer: row.offer,
-          packSize: row.pack_size,
-          price: row.price,
-          bv: row.bv,
-          featured: row.featured,
-          inStock: row.in_stock,
-          image: row.image,
-          imageAlt: row.image_alt,
-          shortDescription: row.short_description,
-          details: row.details,
-        })
+    ? sortProductsNewestFirst(
+        (productsRes.data as RawProductRow[])
+          .filter((row) => row.is_active !== false)
+          .map(mapRawProductRow)
       )
     : [];
 
@@ -182,25 +317,153 @@ export async function fetchPublicStorefrontFromSupabase(): Promise<{
   return { products, campaigns, settings };
 }
 
-export function subscribeToStorefrontChanges(onUpdate: () => void): () => void {
+function clearReconnectTimer(entry: ManagedChannel): void {
+  if (entry.reconnectTimer !== null) {
+    window.clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect(table: RealtimeTable, entry: ManagedChannel): void {
+  if (entry.intentionalClose || entry.listeners.size === 0) return;
+  if (entry.reconnectTimer !== null) return;
+  const delay = Math.min(15000, 1000 * 2 ** Math.min(entry.retryCount, 4));
+  entry.retryCount += 1;
+  entry.reconnectTimer = window.setTimeout(() => {
+    entry.reconnectTimer = null;
+    if (entry.intentionalClose || entry.listeners.size === 0) return;
+    recreateTableChannel(table, entry);
+  }, delay);
+}
+
+function attachTableChannel(table: RealtimeTable, entry: ManagedChannel): void {
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  const channel = client
+    .channel(`public:${table}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table },
+      (payload: RealtimePostgresChangesPayload<Record<string, unknown>>) => {
+        const eventType = payload.eventType as RealtimeEventType;
+        const normalized: RealtimeTablePayload<Record<string, unknown>> = {
+          table,
+          eventType,
+          new:
+            payload.new && Object.keys(payload.new).length > 0
+              ? payload.new
+              : null,
+          old:
+            payload.old && Object.keys(payload.old).length > 0
+              ? payload.old
+              : null,
+        };
+        for (const listener of entry.listeners) {
+          listener(normalized);
+        }
+      }
+    )
+    .subscribe((status) => {
+      if (entry.intentionalClose) return;
+      entry.status = status;
+      if (status === 'SUBSCRIBED') {
+        entry.retryCount = 0;
+        clearReconnectTimer(entry);
+      } else if (
+        status === 'CHANNEL_ERROR' ||
+        status === 'TIMED_OUT' ||
+        status === 'CLOSED'
+      ) {
+        scheduleReconnect(table, entry);
+      }
+      emitConnectionState();
+    });
+
+  entry.channel = channel;
+}
+
+function recreateTableChannel(table: RealtimeTable, entry: ManagedChannel): void {
+  const client = getSupabaseClient();
+  if (!client || entry.intentionalClose || entry.listeners.size === 0) return;
+  clearReconnectTimer(entry);
+  const oldChannel = entry.channel;
+  entry.status = 'CONNECTING';
+  // Remove previous channel instance first so channel names stay 1-per-table
+  void client.removeChannel(oldChannel).finally(() => {
+    if (entry.intentionalClose || entry.listeners.size === 0) return;
+    attachTableChannel(table, entry);
+    emitConnectionState();
+  });
+}
+
+export function subscribeToRealtimeTable(
+  table: RealtimeTable,
+  listener: TableListener
+): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
 
-  const channel = client
-    .channel('murari-storefront-live')
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'products' },
-      () => onUpdate()
-    )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'campaigns' },
-      () => onUpdate()
-    )
-    .subscribe();
+  let entry = managedChannels.get(table);
+  if (!entry) {
+    entry = {
+      channel: null as unknown as RealtimeChannel,
+      listeners: new Set([listener]),
+      status: 'CONNECTING',
+      intentionalClose: false,
+      retryCount: 0,
+      reconnectTimer: null,
+    };
+    managedChannels.set(table, entry);
+    attachTableChannel(table, entry);
+    emitConnectionState();
+  } else {
+    entry.listeners.add(listener);
+  }
 
   return () => {
-    void client.removeChannel(channel);
+    const current = managedChannels.get(table);
+    if (!current) return;
+    current.listeners.delete(listener);
+    if (current.listeners.size === 0) {
+      current.intentionalClose = true;
+      clearReconnectTimer(current);
+      managedChannels.delete(table);
+      void client.removeChannel(current.channel);
+      emitConnectionState();
+    }
+  };
+}
+
+export function forceReconnectRealtime(): void {
+  if (!isSupabasePublicConfigured()) return;
+  for (const [table, entry] of managedChannels.entries()) {
+    if (entry.intentionalClose || entry.listeners.size === 0) continue;
+    if (entry.status !== 'SUBSCRIBED') {
+      entry.retryCount = 0;
+      recreateTableChannel(table, entry);
+    }
+  }
+  emitConnectionState();
+}
+
+export function subscribeToStorefrontChanges(onUpdate: () => void): () => void {
+  const unsubLocal = subscribeToLocalSync(onUpdate);
+  const tables: RealtimeTable[] = [
+    'products',
+    'categories',
+    'banners',
+    'site_settings',
+    'campaigns',
+  ];
+  const unsubs = tables.map((table) =>
+    subscribeToRealtimeTable(table, () => onUpdate())
+  );
+
+  return () => {
+    unsubLocal();
+    for (const unsub of unsubs) {
+      unsub();
+    }
   };
 }

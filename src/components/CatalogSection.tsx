@@ -50,6 +50,7 @@ interface CatalogSectionProps {
   mobileFiltersOpen: boolean;
   onOpenMobileFilters: () => void;
   onCloseMobileFilters: () => void;
+  isLoading?: boolean;
 }
 
 export function CatalogSection({
@@ -80,6 +81,7 @@ export function CatalogSection({
   mobileFiltersOpen,
   onOpenMobileFilters,
   onCloseMobileFilters,
+  isLoading = false,
 }: CatalogSectionProps) {
   const [currentPage, setCurrentPage] = useState(1);
   const [desktopCols, setDesktopCols] = useState<4 | 3>(4);
@@ -327,7 +329,23 @@ export function CatalogSection({
           </div>
 
           {/* Section 6: Product Grid */}
-          {visibleProducts.length > 0 ? (
+          {isLoading && visibleProducts.length === 0 ? (
+            <div
+              aria-label="Loading products"
+              className={`grid grid-cols-2 ${
+                desktopCols === 3 ? 'lg:grid-cols-3' : 'lg:grid-cols-4'
+              } gap-x-4 gap-y-7 sm:gap-x-6 sm:gap-y-8`}
+            >
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div key={idx} className="space-y-2.5 animate-pulse">
+                  <div className="aspect-square w-full bg-[#F1F1F1]" />
+                  <div className="h-3.5 bg-[#F1F1F1] w-4/5 mx-auto" />
+                  <div className="h-3 bg-[#F1F1F1] w-1/2 mx-auto" />
+                  <div className="h-9 bg-[#F1F1F1] w-full mt-2" />
+                </div>
+              ))}
+            </div>
+          ) : visibleProducts.length > 0 ? (
             <>
               <div
                 data-testid="product-grid"

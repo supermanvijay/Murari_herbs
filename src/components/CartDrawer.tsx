@@ -1,5 +1,12 @@
 import { useEffect } from 'react';
-import { Minus, Plus, ShoppingCart, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Minus,
+  Plus,
+  ShoppingCart,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { FREE_SHIPPING_THRESHOLD } from '../data/catalog';
 import type { StoreSettings } from '../data/storeDefaults';
 import {
@@ -7,11 +14,18 @@ import {
   formatINR,
   type CartItem,
 } from '../utils/storeLogic';
+import {
+  getCartItemKey,
+  type ReconciledCartResult,
+} from '../utils/realtimeSync';
 
 interface CartDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   cart: CartItem[];
+  cartIssues?: ReconciledCartResult['issuesByKey'];
+  hasBlockingIssues?: boolean;
+  onRemoveUnavailable?: () => void;
   settings?: StoreSettings;
   onUpdateQuantity: (
     productId: string,
@@ -26,6 +40,9 @@ export function CartDrawer({
   isOpen,
   onClose,
   cart,
+  cartIssues = {},
+  hasBlockingIssues = false,
+  onRemoveUnavailable,
   settings,
   onUpdateQuantity,
   onRemoveItem,
@@ -120,16 +137,21 @@ export function CartDrawer({
             </div>
           ) : (
             <ul className="divide-y divide-[#EAEAEA]">
-              {cart.map((item) => (
+              {cart.map((item) => {
+                const issue =
+                  cartIssues[getCartItemKey(item.productId, item.variantId)];
+                const isUnavailable =
+                  issue?.issue === 'removed' || issue?.issue === 'out_of_stock';
+                return (
                 <li
                   key={`${item.productId}-${item.variantId}`}
-                  className="py-4 flex gap-4"
+                  className={`py-4 flex gap-4 ${isUnavailable ? 'opacity-80' : ''}`}
                 >
                   <img
                     src={item.image}
                     alt={item.name}
                     referrerPolicy="no-referrer"
-                    className="w-20 h-20 object-cover bg-[#F6F6F6] shrink-0 border border-[#EAEAEA]"
+                    className={`w-20 h-20 object-cover bg-[#F6F6F6] shrink-0 border border-[#EAEAEA] ${isUnavailable ? 'grayscale' : ''}`}
                   />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-start justify-between gap-2">
@@ -153,6 +175,22 @@ export function CartDrawer({
                         <Trash2 className="w-4 h-4" aria-hidden="true" />
                       </button>
                     </div>
+
+                    {issue && (
+                      <p
+                        className={`mt-2 flex items-start gap-1.5 text-[11px] font-medium px-2 py-1.5 border ${
+                          isUnavailable
+                            ? 'bg-red-50 border-red-200 text-red-700'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                        }`}
+                      >
+                        <AlertTriangle
+                          className="w-3.5 h-3.5 shrink-0 mt-0.5"
+                          aria-hidden="true"
+                        />
+                        <span>{issue.message}</span>
+                      </p>
+                    )}
 
                     <div className="mt-3 flex items-center justify-between">
                       <div className="inline-flex items-center border border-[#E5E5E5] bg-white">
@@ -195,13 +233,31 @@ export function CartDrawer({
                     </div>
                   </div>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
         </div>
 
         {cart.length > 0 && (
           <div className="p-6 bg-white border-t border-[#EAEAEA] space-y-3">
+            {hasBlockingIssues && (
+              <div className="bg-red-50 border border-red-200 px-3 py-2.5 space-y-2">
+                <p className="text-xs font-medium text-red-700">
+                  Some items in your cart are no longer available or out of
+                  stock. Please remove them to proceed.
+                </p>
+                {onRemoveUnavailable && (
+                  <button
+                    type="button"
+                    onClick={onRemoveUnavailable}
+                    className="text-xs font-bold text-red-700 underline hover:text-red-900 cursor-pointer"
+                  >
+                    Remove unavailable items
+                  </button>
+                )}
+              </div>
+            )}
             {totals.totalBv > 0 && (
               <div className="flex items-center justify-between text-xs text-[#777777]">
                 <span>Total Business Volume (BV)</span>
@@ -232,8 +288,9 @@ export function CartDrawer({
             </div>
             <button
               type="button"
+              disabled={hasBlockingIssues}
               onClick={onCheckout}
-              className="w-full bg-[#17795E] hover:bg-[#125E49] text-white font-bold text-xs tracking-wider uppercase py-3.5 px-5 transition-colors cursor-pointer"
+              className="w-full bg-[#17795E] hover:bg-[#125E49] disabled:bg-[#CCCCCC] disabled:cursor-not-allowed text-white font-bold text-xs tracking-wider uppercase py-3.5 px-5 transition-colors cursor-pointer"
             >
               Checkout
             </button>

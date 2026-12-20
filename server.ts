@@ -192,7 +192,7 @@ async function startServer() {
     }
   });
 
-  // Admin Session Check (returns { user, isAdmin } for signed-in Google account)
+  // Admin Session Check (returns { email, isAdmin } for signed-in Supabase Auth user)
   app.get(
     '/api/admin/session',
     requireAuth,

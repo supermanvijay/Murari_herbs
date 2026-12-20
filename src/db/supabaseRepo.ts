@@ -332,22 +332,42 @@ export async function sbEnsureSeededStorefront(): Promise<void> {
 export async function sbGetOrCreateUser(uid: string, email: string) {
   await sbEnsureSeededStorefront();
   const supabase = getSupabaseAdmin();
+  const normalized = normalizeEmail(email);
 
-  const { data: settingsRow } = await supabase
-    .from('store_settings')
-    .select('admin_emails')
-    .eq('id', 'default')
-    .single();
+  const [{ data: settingsRow }, { data: adminUserRow }] = await Promise.all([
+    supabase
+      .from('store_settings')
+      .select('admin_emails')
+      .eq('id', 'default')
+      .maybeSingle(),
+    supabase
+      .from('admin_users')
+      .select('id, user_id, email, role')
+      .ilike('email', normalized)
+      .maybeSingle(),
+  ]);
 
   const configuredAdmins = Array.isArray(settingsRow?.admin_emails)
     ? (settingsRow.admin_emails as string[]).map(normalizeEmail)
     : DEFAULT_ADMIN_EMAILS;
 
-  const normalized = normalizeEmail(email);
+  const isInAdminUsersTable =
+    Boolean(adminUserRow) &&
+    String(adminUserRow?.role || '').toLowerCase() === 'admin';
+
   const isAdmin =
+    isInAdminUsersTable ||
     normalized === normalizeEmail(PRIMARY_OWNER_EMAIL) ||
     configuredAdmins.includes(normalized);
   const role = isAdmin ? 'admin' : 'customer';
+
+  // Link Supabase Auth user_id onto admin_users record for RLS auth.uid() checks
+  if (isInAdminUsersTable && adminUserRow?.id && !adminUserRow.user_id) {
+    await supabase
+      .from('admin_users')
+      .update({ user_id: uid })
+      .eq('id', adminUserRow.id);
+  }
 
   const { data: upserted, error } = await supabase
     .from('users')
@@ -357,7 +377,8 @@ export async function sbGetOrCreateUser(uid: string, email: string) {
 
   if (error) {
     console.error('Supabase error in sbGetOrCreateUser:', error);
-    throw new Error('Failed to verify account access.', { cause: error });
+    // Still honor verified admin_users / allowlist if legacy users table is absent
+    return { uid, email: normalized, role };
   }
   return upserted;
 }

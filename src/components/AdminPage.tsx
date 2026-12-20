@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,6 +7,7 @@ import {
   Eye,
   EyeOff,
   IndianRupee,
+  Loader2,
   Lock,
   LogOut,
   Megaphone,
@@ -34,7 +34,16 @@ import {
   type PromoCodeRule,
   type StoreSettings,
 } from '../data/storeDefaults';
-import { auth, authFetch, logOut, signInWithGoogle } from '../lib/firebase';
+import {
+  isSupabaseAuthConfigured,
+  onSupabaseAuthStateChange,
+  sendSupabasePasswordReset,
+  signInWithSupabaseEmail,
+  signUpWithSupabaseEmail,
+  supabaseAuthFetch,
+  supabaseSignOut,
+  type SupabaseAuthUser,
+} from '../lib/supabaseAuth';
 import { formatINR, type OrderRecord } from '../utils/storeLogic';
 import {
   GalleryImageUploader,
@@ -126,11 +135,17 @@ export function AdminPage({
   onBackToShop,
   onStorefrontUpdated,
 }: AdminPageProps) {
-  const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [authUser, setAuthUser] = useState<SupabaseAuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [checkingSession, setCheckingSession] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authMode, setAuthMode] = useState<'signin' | 'signup' | 'reset'>('signin');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('products');
   const [loadingData, setLoadingData] = useState(false);
@@ -194,7 +209,7 @@ export function AdminPage({
   const loadOverview = useCallback(async () => {
     setLoadingData(true);
     try {
-      const res = await authFetch('/api/admin/overview');
+      const res = await supabaseAuthFetch('/api/admin/overview');
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Unable to load store admin overview.');
@@ -216,18 +231,20 @@ export function AdminPage({
   }, []);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFbUser(user);
+    const unsub = onSupabaseAuthStateChange(async (session) => {
+      const user = session?.user ?? null;
+      setAuthUser(user);
       setAuthReady(true);
       setAuthError(null);
       if (!user) {
         setIsAdmin(false);
+        setCheckingSession(false);
         return;
       }
 
       setCheckingSession(true);
       try {
-        const res = await authFetch('/api/admin/session');
+        const res = await supabaseAuthFetch('/api/admin/session');
         const data = await res.json();
         if (res.ok && data.isAdmin) {
           setIsAdmin(true);
@@ -247,19 +264,62 @@ export function AdminPage({
     return () => unsub();
   }, [loadOverview]);
 
-  const handleGoogleSignIn = async () => {
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
+
+    const email = loginEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setAuthError('Please enter a valid email address.');
+      return;
+    }
+
+    if (authMode === 'reset') {
+      setAuthSubmitting(true);
+      try {
+        await sendSupabasePasswordReset(email);
+        setAuthNotice('Password reset link sent. Please check your inbox.');
+      } catch (err) {
+        setAuthError(
+          err instanceof Error ? err.message : 'Could not send reset email.'
+        );
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
+
+    if (loginPassword.length < 6) {
+      setAuthError('Password must be at least 6 characters.');
+      return;
+    }
+
+    setAuthSubmitting(true);
     try {
-      await signInWithGoogle();
+      if (authMode === 'signin') {
+        await signInWithSupabaseEmail(email, loginPassword);
+      } else {
+        const result = await signUpWithSupabaseEmail(email, loginPassword);
+        if (result.needsEmailConfirmation) {
+          setAuthNotice(
+            'Account created! Please check your email to confirm your address, then sign in.'
+          );
+          setAuthMode('signin');
+        }
+      }
+      setLoginPassword('');
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : 'Google Sign-In was cancelled.';
+        err instanceof Error ? err.message : 'Authentication failed.';
       setAuthError(message);
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
   const handleSignOut = async () => {
-    await logOut();
+    await supabaseSignOut();
     setIsAdmin(false);
     setProducts([]);
     setOrders([]);
@@ -428,7 +488,7 @@ export function AdminPage({
       const url = isEdit
         ? `/api/admin/products/${encodeURIComponent(productForm.id!)}`
         : '/api/admin/products';
-      const res = await authFetch(url, {
+      const res = await supabaseAuthFetch(url, {
         method: isEdit ? 'PUT' : 'POST',
         body: JSON.stringify(payload),
       });
@@ -458,7 +518,7 @@ export function AdminPage({
     const nextActive = product.isActive === false;
     setTogglingActiveId(product.id);
     try {
-      const res = await authFetch(
+      const res = await supabaseAuthFetch(
         `/api/admin/products/${encodeURIComponent(product.id)}/active`,
         {
           method: 'PATCH',
@@ -489,7 +549,7 @@ export function AdminPage({
     if (selectedProductIds.length === 0) return;
     setBulkDeleting(true);
     try {
-      const res = await authFetch('/api/admin/products/bulk-delete', {
+      const res = await supabaseAuthFetch('/api/admin/products/bulk-delete', {
         method: 'POST',
         body: JSON.stringify({ ids: selectedProductIds }),
       });
@@ -530,7 +590,7 @@ export function AdminPage({
 
   const handleDeleteProduct = async (product: Product) => {
     try {
-      const res = await authFetch(
+      const res = await supabaseAuthFetch(
         `/api/admin/products/${encodeURIComponent(product.id)}`,
         { method: 'DELETE' }
       );
@@ -550,7 +610,7 @@ export function AdminPage({
 
   const handleDeleteAllProducts = async () => {
     try {
-      const res = await authFetch('/api/admin/products', { method: 'DELETE' });
+      const res = await supabaseAuthFetch('/api/admin/products', { method: 'DELETE' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not clear products.');
       setConfirmDeleteAll(false);
@@ -569,7 +629,7 @@ export function AdminPage({
   const handleRestoreDefaultProducts = async () => {
     setRestoringCatalog(true);
     try {
-      const res = await authFetch('/api/admin/products/restore', {
+      const res = await supabaseAuthFetch('/api/admin/products/restore', {
         method: 'POST',
       });
       const data = await res.json();
@@ -596,7 +656,7 @@ export function AdminPage({
   ) => {
     setUpdatingOrderId(orderId);
     try {
-      const res = await authFetch(
+      const res = await supabaseAuthFetch(
         `/api/admin/orders/${encodeURIComponent(orderId)}`,
         {
           method: 'PATCH',
@@ -657,7 +717,7 @@ export function AdminPage({
       const url = isEdit
         ? `/api/admin/campaigns/${encodeURIComponent(campaignForm.id!)}`
         : '/api/admin/campaigns';
-      const res = await authFetch(url, {
+      const res = await supabaseAuthFetch(url, {
         method: isEdit ? 'PUT' : 'POST',
         body: JSON.stringify({
           ...campaignForm,
@@ -683,7 +743,7 @@ export function AdminPage({
 
   const handleDeleteCampaign = async (post: CampaignPost) => {
     try {
-      const res = await authFetch(
+      const res = await supabaseAuthFetch(
         `/api/admin/campaigns/${encodeURIComponent(post.id)}`,
         { method: 'DELETE' }
       );
@@ -731,7 +791,7 @@ export function AdminPage({
   const handleAddAdminEmail = () => {
     const email = newAdminEmail.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      notify('error', 'Enter a valid Google email address.');
+      notify('error', 'Enter a valid email address.');
       return;
     }
     if (!settingsForm.adminEmails.includes(email)) {
@@ -758,7 +818,7 @@ export function AdminPage({
     e.preventDefault();
     setSavingSettings(true);
     try {
-      const res = await authFetch('/api/admin/settings', {
+      const res = await supabaseAuthFetch('/api/admin/settings', {
         method: 'PUT',
         body: JSON.stringify(settingsForm),
       });
@@ -790,14 +850,15 @@ export function AdminPage({
             Verifying Store Admin Access
           </h1>
           <p className="text-xs text-[#777777]">
-            Checking your Google sign-in credentials...
+            Checking your Supabase session credentials...
           </p>
         </div>
       </div>
     );
   }
 
-  if (!fbUser) {
+  if (!authUser) {
+    const configured = isSupabaseAuthConfigured();
     return (
       <div
         data-testid="admin-page"
@@ -810,7 +871,7 @@ export function AdminPage({
             </span>
             <div>
               <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#17795E]">
-                Authorised Store Control
+                Supabase Auth · Authorised Control
               </span>
               <h1 className="text-xl font-extrabold text-[#222222] tracking-tight">
                 Store Admin Panel
@@ -819,37 +880,162 @@ export function AdminPage({
           </div>
 
           <p className="text-xs sm:text-sm text-[#555555] leading-relaxed">
-            Sign in with the authorised owner Google account (
-            <span className="font-semibold text-[#222222]">
-              {PRIMARY_OWNER_EMAIL}
-            </span>
-            ) to edit products, prices, 1+1 offers, campaigns, About SHPL text,
-            promo codes, and customer delivery statuses.
+            {authMode === 'signin' &&
+              'Sign in with your authorised Supabase admin email and password to manage products, stock, images, offers, and orders live across all phones.'}
+            {authMode === 'signup' &&
+              'First-time setup: create a Supabase Auth account for an authorised admin email (such as the store owner email) to unlock admin access.'}
+            {authMode === 'reset' &&
+              'Enter your admin email address and we will send a password reset link via Supabase Auth.'}
           </p>
 
+          {!configured && (
+            <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 px-3 py-2.5 leading-relaxed">
+              Supabase client environment variables (
+              <code className="font-semibold">VITE_SUPABASE_URL</code> and{' '}
+              <code className="font-semibold">VITE_SUPABASE_PUBLISHABLE_KEY</code>
+              ) are not configured yet. Add them in Settings &rarr; Secrets and
+              restart the app.
+            </div>
+          )}
+
           {authError && (
-            <p className="text-xs text-red-700 bg-red-50 border border-red-200 px-3 py-2">
+            <p role="alert" className="text-xs text-red-700 bg-red-50 border border-red-200 px-3 py-2">
               {authError}
             </p>
           )}
 
-          <div className="space-y-3">
+          {authNotice && (
+            <p role="status" className="text-xs text-[#17795E] bg-[#F0F9F6] border border-[#17795E]/30 px-3 py-2">
+              {authNotice}
+            </p>
+          )}
+
+          <form onSubmit={handleAuthSubmit} className="space-y-4" noValidate>
+            <div>
+              <label
+                htmlFor="admin-login-email"
+                className="block text-xs font-semibold text-[#222222] mb-1.5"
+              >
+                Admin Email
+              </label>
+              <input
+                id="admin-login-email"
+                type="email"
+                autoComplete="email"
+                required
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                placeholder={PRIMARY_OWNER_EMAIL}
+                className="w-full h-11 px-3 bg-white border border-[#E5E5E5] text-sm text-[#222222] focus:outline-none focus:border-[#17795E]"
+              />
+            </div>
+
+            {authMode !== 'reset' && (
+              <div>
+                <label
+                  htmlFor="admin-login-password"
+                  className="block text-xs font-semibold text-[#222222] mb-1.5"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="admin-login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete={
+                      authMode === 'signin' ? 'current-password' : 'new-password'
+                    }
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter password"
+                    className="w-full h-11 pl-3 pr-10 bg-white border border-[#E5E5E5] text-sm text-[#222222] focus:outline-none focus:border-[#17795E]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#777777] hover:text-[#222222] cursor-pointer"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              className="w-full py-3.5 px-5 bg-[#17795E] hover:bg-[#125E49] text-white text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
+              type="submit"
+              disabled={authSubmitting || !configured}
+              className="w-full py-3.5 px-5 bg-[#17795E] hover:bg-[#125E49] disabled:opacity-60 text-white text-xs font-bold uppercase tracking-wider inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
-              Sign in with Google
+              {authSubmitting && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              )}
+              <span>
+                {authSubmitting
+                  ? 'Please wait...'
+                  : authMode === 'signin'
+                  ? 'Sign In to Admin Panel'
+                  : authMode === 'signup'
+                  ? 'Create Admin Account'
+                  : 'Send Reset Link'}
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={onBackToShop}
-              className="w-full py-3 px-5 bg-white border border-[#E5E5E5] hover:border-[#17795E] text-[#222222] text-xs font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Back to Storefront</span>
-            </button>
+          </form>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#555555] pt-1 border-t border-[#EAEAEA]">
+            {authMode === 'signin' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setAuthError(null);
+                    setAuthNotice(null);
+                  }}
+                  className="hover:text-[#17795E] font-medium cursor-pointer"
+                >
+                  First time? Create account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('reset');
+                    setAuthError(null);
+                    setAuthNotice(null);
+                  }}
+                  className="hover:text-[#17795E] font-medium cursor-pointer"
+                >
+                  Forgot password?
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('signin');
+                  setAuthError(null);
+                  setAuthNotice(null);
+                }}
+                className="hover:text-[#17795E] font-medium cursor-pointer"
+              >
+                Back to sign in
+              </button>
+            )}
           </div>
+
+          <button
+            type="button"
+            onClick={onBackToShop}
+            className="w-full py-3 px-5 bg-white border border-[#E5E5E5] hover:border-[#17795E] text-[#222222] text-xs font-semibold uppercase tracking-wider inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Back to Storefront</span>
+          </button>
         </div>
       </div>
     );
@@ -872,15 +1058,17 @@ export function AdminPage({
                 Admin Access Restricted
               </h1>
               <p className="text-xs text-[#777777] mt-0.5 break-all">
-                Signed in as {fbUser.email}
+                Signed in as {authUser.email}
               </p>
             </div>
           </div>
 
           <p className="text-xs text-[#555555] leading-relaxed">
-            This Google account is not on the authorised store admin list. Please
-            sign in with <span className="font-semibold">{PRIMARY_OWNER_EMAIL}</span>{' '}
-            or ask the store owner to add your email in Settings.
+            This Supabase account is not on the authorised store admin list.
+            Please sign in with{' '}
+            <span className="font-semibold">{PRIMARY_OWNER_EMAIL}</span> or ask
+            the store owner to add your email in Settings /{' '}
+            <code className="font-semibold">admin_users</code>.
           </p>
 
           <div className="flex flex-col sm:flex-row gap-3">
@@ -889,7 +1077,7 @@ export function AdminPage({
               onClick={handleSignOut}
               className="flex-1 py-3 px-4 bg-[#222222] hover:bg-[#17795E] text-white text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
             >
-              Switch Google Account
+              Sign Out &amp; Switch
             </button>
             <button
               type="button"
@@ -915,7 +1103,7 @@ export function AdminPage({
           <div>
             <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.12em] text-[#17795E]">
               <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Admin Workspace · {fbUser.email}</span>
+              <span>Admin Workspace · {authUser.email}</span>
             </div>
             <h1 className="mt-1 text-xl sm:text-2xl font-extrabold tracking-tight text-[#222222]">
               {settingsForm.storeName} — Full Store Control
@@ -1947,7 +2135,7 @@ export function AdminPage({
 
               <div className="bg-white border border-[#EAEAEA] p-5 sm:p-6 space-y-4">
                 <h2 className="text-base font-bold text-[#222222] pb-3 border-b border-[#EAEAEA]">
-                  Authorised Admin Google Accounts
+                  Authorised Admin Accounts
                 </h2>
                 <ul className="space-y-2 text-xs">
                   {settingsForm.adminEmails.map((email) => (
@@ -1978,7 +2166,7 @@ export function AdminPage({
                 <div className="flex gap-2 pt-2 text-xs">
                   <input
                     type="email"
-                    placeholder="Add co-admin Gmail address"
+                    placeholder="Add co-admin email address"
                     value={newAdminEmail}
                     onChange={(e) => setNewAdminEmail(e.target.value)}
                     className="flex-1 h-9 px-3 bg-[#FAFAFA] border border-[#E5E5E5]"

@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { GripVertical, ImagePlus, Loader2, Trash2, Upload } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { supabaseAuthFetch } from '../lib/supabaseAuth';
 
 const MAX_DIMENSION = 1200;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -70,7 +70,7 @@ async function uploadSingleFile(
   folder: 'products' | 'campaigns'
 ): Promise<string> {
   const { dataBase64, contentType } = await compressImageForUpload(file);
-  const res = await authFetch('/api/admin/upload-image', {
+  const res = await supabaseAuthFetch('/api/admin/upload-image', {
     method: 'POST',
     body: JSON.stringify({ dataBase64, contentType, folder }),
   });

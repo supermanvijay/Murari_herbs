@@ -201,3 +201,24 @@ test('dynamic store settings and media/email validation helpers work as expected
   assert.equal(mapped.variants[0].label, '30ml');
 });
 
+test('filterAndSortProducts and getCategoryCounts never drop products on undefined/NaN price bounds or unknown categories', () => {
+  const sample = PRODUCTS.slice(0, 5);
+  assert.equal(
+    filterAndSortProducts(sample, 'all', '', 'featured', 'all', undefined, undefined).length,
+    5
+  );
+  assert.equal(
+    filterAndSortProducts(sample, 'all', '', 'featured', 'all', Number.NaN, Number.NaN).length,
+    5
+  );
+  const withUnknownCat = [
+    ...sample,
+    {
+      ...sample[0],
+      id: 'unknown-cat-prod',
+      categoryId: 'mystery' as unknown as (typeof sample)[0]['categoryId'],
+    },
+  ];
+  const counts = getCategoryCounts(withUnknownCat);
+  assert.ok(Object.values(counts).every((n) => Number.isFinite(n)));
+});

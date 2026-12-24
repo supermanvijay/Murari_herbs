@@ -106,7 +106,9 @@ export function getCategoryCounts(
     'promotional-tools': 0,
   };
   for (const product of products) {
-    counts[product.categoryId] += 1;
+    if (product.categoryId in counts) {
+      counts[product.categoryId] += 1;
+    }
   }
   return counts;
 }
@@ -134,6 +136,8 @@ export function filterAndSortProducts(
   maxPrice?: number
 ): Product[] {
   const query = searchQuery.trim().toLowerCase();
+  const hasMin = typeof minPrice === 'number' && Number.isFinite(minPrice);
+  const hasMax = typeof maxPrice === 'number' && Number.isFinite(maxPrice);
 
   const filtered = products.filter((product) => {
     const matchesCategory = category === 'all' || product.categoryId === category;
@@ -143,8 +147,8 @@ export function filterAndSortProducts(
     if (!matchesSubCategory) return false;
 
     const basePrice = product.variants[0]?.price ?? 0;
-    if (typeof minPrice === 'number' && basePrice < minPrice) return false;
-    if (typeof maxPrice === 'number' && basePrice > maxPrice) return false;
+    if (hasMin && basePrice < minPrice) return false;
+    if (hasMax && basePrice > maxPrice) return false;
 
     if (!query) return true;
     return (
@@ -159,9 +163,9 @@ export function filterAndSortProducts(
 
   const sorted = [...filtered];
   if (sort === 'price-asc') {
-    sorted.sort((a, b) => a.variants[0].price - b.variants[0].price);
+    sorted.sort((a, b) => (a.variants[0]?.price ?? 0) - (b.variants[0]?.price ?? 0));
   } else if (sort === 'price-desc') {
-    sorted.sort((a, b) => b.variants[0].price - a.variants[0].price);
+    sorted.sort((a, b) => (b.variants[0]?.price ?? 0) - (a.variants[0]?.price ?? 0));
   }
   return sorted;
 }

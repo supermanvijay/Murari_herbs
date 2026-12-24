@@ -51,6 +51,8 @@ interface CatalogSectionProps {
   onOpenMobileFilters: () => void;
   onCloseMobileFilters: () => void;
   isLoading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
 }
 
 export function CatalogSection({
@@ -82,6 +84,8 @@ export function CatalogSection({
   onOpenMobileFilters,
   onCloseMobileFilters,
   isLoading = false,
+  error = null,
+  onRetry,
 }: CatalogSectionProps) {
   const [currentPage, setCurrentPage] = useState(1);
   const [desktopCols, setDesktopCols] = useState<4 | 3>(4);
@@ -129,7 +133,9 @@ export function CatalogSection({
       : CATEGORIES.find((c) => c.id === selectedCategory)?.name ?? '';
 
   const isPriceFiltered =
-    minPrice > priceBounds.min || maxPrice < priceBounds.max;
+    priceBounds.max > priceBounds.min &&
+    maxPrice >= priceBounds.min &&
+    (minPrice > priceBounds.min || maxPrice < priceBounds.max);
 
   const chips: { key: string; label: string; onClear: () => void }[] = [];
   if (selectedCategory !== 'all' && activeCategoryName) {
@@ -231,7 +237,9 @@ export function CatalogSection({
                 </button>
 
                 <p className="text-[11px] sm:text-xs text-[#777777] tabular-nums truncate">
-                  {filteredProducts.length > 0 ? (
+                  {isLoading && filteredProducts.length === 0 ? (
+                    'Loading products...'
+                  ) : filteredProducts.length > 0 ? (
                     <>
                       Showing {startIndex + 1}–
                       {Math.min(
@@ -414,6 +422,27 @@ export function CatalogSection({
                 )}
               </div>
             </>
+          ) : error && totalProductCount === 0 ? (
+            <div
+              data-testid="catalog-error-state"
+              className="border border-[#EAEAEA] bg-[#F6F6F6] p-10 text-center"
+            >
+              <p className="text-lg font-bold text-[#222222]">
+                Unable to load products
+              </p>
+              <p className="mt-1.5 text-xs text-[#777777] max-w-md mx-auto">
+                {error}
+              </p>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="mt-5 px-6 py-2.5 bg-[#17795E] hover:bg-[#125E49] text-white text-xs font-semibold uppercase tracking-wide cursor-pointer"
+                >
+                  Retry Loading Products
+                </button>
+              )}
+            </div>
           ) : (
             <div className="border border-[#EAEAEA] bg-[#F6F6F6] p-10 text-center">
               <p className="text-lg font-bold text-[#222222]">

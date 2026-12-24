@@ -143,40 +143,45 @@ export default function App() {
   const [route, setRoute] = useState<PageRoute>(() => getRouteFromHash([]));
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
   const [hasLoadedStorefront, setHasLoadedStorefront] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const retryAttemptRef = useRef(0);
   const [realtimeState, setRealtimeState] =
     useState<RealtimeConnectionState>('connecting');
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isAccountOpen, setIsAccountOpen] = useState(false);
 
-  const syncPriceBounds = useCallback((nextProducts: Product[]) => {
-    const nextBounds = getPriceBounds(nextProducts);
-    if (nextProducts.length === 0) {
+  // Keep slider bounds synchronized in a pure effect (never inside a state updater)
+  useEffect(() => {
+    if (catalogProducts.length === 0) {
+      priceBoundsInitRef.current = false;
+      prevBoundsRef.current = { min: 0, max: 0 };
       setMinPrice(0);
       setMaxPrice(0);
-      prevBoundsRef.current = { min: 0, max: 0 };
       return;
     }
+
     if (!priceBoundsInitRef.current) {
       priceBoundsInitRef.current = true;
-      prevBoundsRef.current = nextBounds;
-      setMinPrice(nextBounds.min);
-      setMaxPrice(nextBounds.max);
+      prevBoundsRef.current = priceBounds;
+      setMinPrice(priceBounds.min);
+      setMaxPrice(priceBounds.max);
       return;
     }
+
     const oldBounds = prevBoundsRef.current;
-    prevBoundsRef.current = nextBounds;
+    prevBoundsRef.current = priceBounds;
     setMinPrice((prev) =>
-      prev <= oldBounds.min || prev < nextBounds.min || prev > nextBounds.max
-        ? nextBounds.min
+      prev <= oldBounds.min || prev < priceBounds.min || prev > priceBounds.max
+        ? priceBounds.min
         : prev
     );
     setMaxPrice((prev) =>
-      prev >= oldBounds.max || prev > nextBounds.max || prev < nextBounds.min || prev === 0
-        ? nextBounds.max
+      prev >= oldBounds.max || prev > priceBounds.max || prev < priceBounds.min || prev === 0
+        ? priceBounds.max
         : prev
     );
-  }, []);
+  }, [catalogProducts.length, priceBounds.min, priceBounds.max]);
 
   const applyStorefrontPayload = useCallback(
     (data: {
@@ -186,16 +191,15 @@ export default function App() {
     }) => {
       if (Array.isArray(data.products)) {
         setCatalogProducts(data.products);
-        syncPriceBounds(data.products);
       }
-      if (Array.isArray(data.campaigns)) {
+      if (Array.isArray(data.campaigns) && data.campaigns.length > 0) {
         setCampaigns(data.campaigns);
       }
       if (data.settings) {
         setStoreSettings(data.settings);
       }
     },
-    [syncPriceBounds]
+    []
   );
 
   const refreshStorefront = useCallback(async () => {
@@ -207,10 +211,14 @@ export default function App() {
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
         const data = await res.json();
-        applyStorefrontPayload(data);
-        setIsLoadingCatalog(false);
-        setHasLoadedStorefront(true);
-        return;
+        if (Array.isArray(data?.products)) {
+          applyStorefrontPayload(data);
+          retryAttemptRef.current = 0;
+          setCatalogError(null);
+          setIsLoadingCatalog(false);
+          setHasLoadedStorefront(true);
+          return;
+        }
       }
     } catch {
       // Fall through to direct Supabase public read when API server is unavailable
@@ -219,8 +227,10 @@ export default function App() {
     if (isSupabasePublicConfigured()) {
       try {
         const sbData = await fetchPublicStorefrontFromSupabase();
-        if (sbData) {
+        if (sbData && Array.isArray(sbData.products)) {
           applyStorefrontPayload(sbData);
+          retryAttemptRef.current = 0;
+          setCatalogError(null);
           setIsLoadingCatalog(false);
           setHasLoadedStorefront(true);
           return;
@@ -229,8 +239,11 @@ export default function App() {
         // Keep current live state while reconnecting
       }
     }
+
+    setCatalogError(
+      'Unable to load products right now. Please check your connection and try again.'
+    );
     setIsLoadingCatalog(false);
-    setHasLoadedStorefront(true);
   }, [applyStorefrontPayload]);
 
   const handleAdminStorefrontUpdated = useCallback(async () => {
@@ -251,17 +264,17 @@ export default function App() {
     });
 
     const unsubProducts = subscribeToRealtimeTable('products', (payload) => {
-      setCatalogProducts((prev) => {
-        const next = applyProductRealtimeEvent(
+      setCatalogProducts((prev) =>
+        applyProductRealtimeEvent(
           prev,
           payload.eventType,
           payload.new as RawProductRow | null,
           payload.old as RawProductRow | null,
           mapRawProductRow
-        );
-        syncPriceBounds(next);
-        return next;
-      });
+        )
+      );
+      retryAttemptRef.current = 0;
+      setCatalogError(null);
       setIsLoadingCatalog(false);
       setHasLoadedStorefront(true);
     });
@@ -308,7 +321,18 @@ export default function App() {
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [refreshStorefront, syncPriceBounds]);
+  }, [refreshStorefront]);
+
+  // Auto-retry with backoff if initial catalog fetch failed (even when realtime is connected)
+  useEffect(() => {
+    if (!catalogError || catalogProducts.length > 0) return;
+    const delay = Math.min(15000, 3000 * 2 ** Math.min(retryAttemptRef.current, 2));
+    retryAttemptRef.current += 1;
+    const timer = window.setTimeout(() => {
+      void refreshStorefront();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [catalogError, catalogProducts.length, refreshStorefront]);
 
   // Fallback polling every 30s ONLY while realtime is disconnected
   useEffect(() => {
@@ -514,14 +538,23 @@ export default function App() {
   };
 
   const filteredProducts = useMemo(() => {
+    const hasBounds =
+      priceBoundsInitRef.current &&
+      priceBounds.max > priceBounds.min &&
+      maxPrice >= priceBounds.min;
+    const activeMinPrice =
+      hasBounds && minPrice > priceBounds.min ? minPrice : undefined;
+    const activeMaxPrice =
+      hasBounds && maxPrice < priceBounds.max ? maxPrice : undefined;
+
     const base = filterAndSortProducts(
       catalogProducts,
       selectedCategory,
       searchQuery,
       sortBy,
       selectedSubCategory,
-      minPrice,
-      maxPrice
+      activeMinPrice,
+      activeMaxPrice
     );
     if (!wishlistOnly) return base;
     return base.filter((p) => wishlistIds.includes(p.id));
@@ -531,6 +564,8 @@ export default function App() {
     selectedSubCategory,
     searchQuery,
     sortBy,
+    priceBounds.min,
+    priceBounds.max,
     minPrice,
     maxPrice,
     wishlistOnly,
@@ -823,6 +858,13 @@ export default function App() {
               onOpenMobileFilters={() => setMobileFiltersOpen(true)}
               onCloseMobileFilters={() => setMobileFiltersOpen(false)}
               isLoading={isLoadingCatalog}
+              error={catalogError}
+              onRetry={() => {
+                setIsLoadingCatalog(true);
+                setCatalogError(null);
+                retryAttemptRef.current = 0;
+                void refreshStorefront();
+              }}
             />
 
             <EditorialAdSection

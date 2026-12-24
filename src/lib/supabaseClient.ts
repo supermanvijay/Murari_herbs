@@ -114,6 +114,9 @@ export function getSupabaseClient(): SupabaseClient | null {
           eventsPerSecond: 10,
         },
       },
+      global: {
+        fetch: (input, init) => fetch(input, { ...init, cache: 'no-store' }),
+      },
     });
   }
   return cachedClient;
@@ -187,11 +190,17 @@ export function mapRawProductRow(row: RawProductRow): Product {
     subCategory: row.sub_category ?? 'General',
     offer: row.offer ?? 'Single',
     packSize: row.pack_size ?? '1pc',
-    price: Number(row.price ?? 0),
-    discountPrice:
-      row.discount_price === null || row.discount_price === undefined
-        ? undefined
-        : Number(row.discount_price),
+    price: Number.isFinite(Number(row.price)) ? Number(row.price) : 0,
+    discountPrice: (() => {
+      const regular = Number(row.price);
+      const disc =
+        row.discount_price === null || row.discount_price === undefined
+          ? NaN
+          : Number(row.discount_price);
+      return Number.isFinite(disc) && disc > 0 && disc < regular
+        ? disc
+        : undefined;
+    })(),
     stockQuantity:
       row.stock_quantity === null || row.stock_quantity === undefined
         ? undefined
@@ -261,8 +270,15 @@ export async function fetchPublicStorefrontFromSupabase(): Promise<{
     client.from('public_store_settings').select('*').limit(1),
   ]);
 
-  if (productsRes.error && campaignsRes.error) {
+  if (productsRes.error) {
+    console.error('Supabase public products query failed:', productsRes.error);
     return null;
+  }
+  if (campaignsRes.error) {
+    console.error('Supabase public campaigns query failed:', campaignsRes.error);
+  }
+  if (settingsRes.error) {
+    console.error('Supabase public settings query failed:', settingsRes.error);
   }
 
   const products: Product[] = Array.isArray(productsRes.data)

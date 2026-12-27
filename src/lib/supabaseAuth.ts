@@ -1,6 +1,6 @@
 import type { Session, User } from '@supabase/supabase-js';
 import {
-  getSupabaseClient,
+  ensureSupabaseClient,
   isSupabasePublicConfigured,
 } from './supabaseClient';
 
@@ -11,7 +11,7 @@ export function isSupabaseAuthConfigured(): boolean {
 }
 
 export async function getSupabaseSession(): Promise<Session | null> {
-  const client = getSupabaseClient();
+  const client = await ensureSupabaseClient();
   if (!client) return null;
   const { data, error } = await client.auth.getSession();
   if (error) return null;
@@ -21,26 +21,31 @@ export async function getSupabaseSession(): Promise<Session | null> {
 export function onSupabaseAuthStateChange(
   callback: (session: Session | null) => void
 ): () => void {
-  const client = getSupabaseClient();
-  if (!client) {
-    callback(null);
-    return () => {};
-  }
-
   let active = true;
-  void client.auth.getSession().then(({ data }) => {
-    if (active) callback(data.session ?? null);
-  });
+  let unsubscribe: (() => void) | null = null;
 
-  const { data: subscription } = client.auth.onAuthStateChange(
-    (_event, session) => {
-      if (active) callback(session ?? null);
+  void ensureSupabaseClient().then((client) => {
+    if (!active) return;
+    if (!client) {
+      callback(null);
+      return;
     }
-  );
+
+    void client.auth.getSession().then(({ data }) => {
+      if (active) callback(data.session ?? null);
+    });
+
+    const { data: subscription } = client.auth.onAuthStateChange(
+      (_event, session) => {
+        if (active) callback(session ?? null);
+      }
+    );
+    unsubscribe = () => subscription.subscription.unsubscribe();
+  });
 
   return () => {
     active = false;
-    subscription.subscription.unsubscribe();
+    unsubscribe?.();
   };
 }
 
@@ -48,7 +53,7 @@ export async function signInWithSupabaseEmail(
   email: string,
   password: string
 ): Promise<Session | null> {
-  const client = getSupabaseClient();
+  const client = await ensureSupabaseClient();
   if (!client) {
     throw new Error(
       'Supabase is not configured. Please set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY.'
@@ -68,7 +73,7 @@ export async function signUpWithSupabaseEmail(
   email: string,
   password: string
 ): Promise<{ session: Session | null; needsEmailConfirmation: boolean }> {
-  const client = getSupabaseClient();
+  const client = await ensureSupabaseClient();
   if (!client) {
     throw new Error(
       'Supabase is not configured. Please set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY.'
@@ -91,7 +96,7 @@ export async function signUpWithSupabaseEmail(
 }
 
 export async function sendSupabasePasswordReset(email: string): Promise<void> {
-  const client = getSupabaseClient();
+  const client = await ensureSupabaseClient();
   if (!client) {
     throw new Error('Supabase is not configured.');
   }
@@ -104,7 +109,7 @@ export async function sendSupabasePasswordReset(email: string): Promise<void> {
 }
 
 export async function supabaseSignOut(): Promise<void> {
-  const client = getSupabaseClient();
+  const client = await ensureSupabaseClient();
   if (!client) return;
   await client.auth.signOut();
 }
@@ -113,7 +118,7 @@ export async function supabaseAuthFetch(
   input: string,
   init: RequestInit = {}
 ): Promise<Response> {
-  const client = getSupabaseClient();
+  const client = await ensureSupabaseClient();
   if (!client) {
     throw new Error('Supabase is not configured.');
   }

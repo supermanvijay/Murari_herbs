@@ -22,14 +22,18 @@ function normalizeSupabaseUrl(raw: string | undefined): string {
   return raw.trim().replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
 }
 
-const supabaseUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
-const supabasePublishableKey = (
+let supabaseUrl = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL);
+let supabasePublishableKey = (
   import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
   import.meta.env.VITE_SUPABASE_ANON_KEY ||
   ''
 ).trim();
+if (supabasePublishableKey.startsWith('sb_secret_')) {
+  supabasePublishableKey = '';
+}
 
 let cachedClient: SupabaseClient | null = null;
+let runtimeConfigPromise: Promise<boolean> | null = null;
 const SYNC_CHANNEL_NAME = 'murari_essentials_live_sync';
 
 export type RealtimeTable =
@@ -100,6 +104,40 @@ export function isSupabasePublicConfigured(): boolean {
   return Boolean(supabaseUrl && supabasePublishableKey);
 }
 
+export async function loadRuntimeSupabaseConfig(): Promise<boolean> {
+  if (isSupabasePublicConfigured()) return true;
+  if (typeof window === 'undefined') return false;
+  if (runtimeConfigPromise) return runtimeConfigPromise;
+
+  runtimeConfigPromise = (async () => {
+    try {
+      const res = await fetch('/api/public-config', { cache: 'no-store' });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        return false;
+      }
+      const data = await res.json();
+      const nextUrl = normalizeSupabaseUrl(data?.supabaseUrl);
+      const nextKey = String(data?.supabasePublishableKey ?? '').trim();
+      if (nextUrl && nextKey && !nextKey.startsWith('sb_secret_')) {
+        supabaseUrl = nextUrl;
+        supabasePublishableKey = nextKey;
+        cachedClient = null;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (!isSupabasePublicConfigured()) {
+        runtimeConfigPromise = null;
+      }
+    }
+  })();
+
+  return runtimeConfigPromise;
+}
+
 export function getSupabaseClient(): SupabaseClient | null {
   if (!isSupabasePublicConfigured()) return null;
   if (!cachedClient) {
@@ -120,6 +158,11 @@ export function getSupabaseClient(): SupabaseClient | null {
     });
   }
   return cachedClient;
+}
+
+export async function ensureSupabaseClient(): Promise<SupabaseClient | null> {
+  const ready = await loadRuntimeSupabaseConfig();
+  return ready ? getSupabaseClient() : null;
 }
 
 export function broadcastStorefrontUpdate(): void {

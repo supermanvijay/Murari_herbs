@@ -32,7 +32,7 @@ import {
   broadcastStorefrontUpdate,
   fetchPublicStorefrontFromSupabase,
   forceReconnectRealtime,
-  isSupabasePublicConfigured,
+  loadRuntimeSupabaseConfig,
   mapRawProductRow,
   subscribeToLocalSync,
   subscribeToRealtimeStatus,
@@ -224,7 +224,7 @@ export default function App() {
       // Fall through to direct Supabase public read when API server is unavailable
     }
 
-    if (isSupabasePublicConfigured()) {
+    if (await loadRuntimeSupabaseConfig()) {
       try {
         const sbData = await fetchPublicStorefrontFromSupabase();
         if (sbData && Array.isArray(sbData.products)) {
@@ -263,28 +263,36 @@ export default function App() {
       void refreshStorefront();
     });
 
-    const unsubProducts = subscribeToRealtimeTable('products', (payload) => {
-      setCatalogProducts((prev) =>
-        applyProductRealtimeEvent(
-          prev,
-          payload.eventType,
-          payload.new as RawProductRow | null,
-          payload.old as RawProductRow | null,
-          mapRawProductRow
-        )
-      );
-      retryAttemptRef.current = 0;
-      setCatalogError(null);
-      setIsLoadingCatalog(false);
-      setHasLoadedStorefront(true);
-    });
+    let active = true;
+    let unsubProducts = () => {};
+    let unsubMeta: Array<() => void> = [];
 
-    const metaTables: RealtimeTable[] = ['campaigns'];
-    const unsubMeta = metaTables.map((table) =>
-      subscribeToRealtimeTable(table, () => {
-        void refreshStorefront();
-      })
-    );
+    void loadRuntimeSupabaseConfig().then((ready) => {
+      if (!active || !ready) return;
+
+      unsubProducts = subscribeToRealtimeTable('products', (payload) => {
+        setCatalogProducts((prev) =>
+          applyProductRealtimeEvent(
+            prev,
+            payload.eventType,
+            payload.new as RawProductRow | null,
+            payload.old as RawProductRow | null,
+            mapRawProductRow
+          )
+        );
+        retryAttemptRef.current = 0;
+        setCatalogError(null);
+        setIsLoadingCatalog(false);
+        setHasLoadedStorefront(true);
+      });
+
+      const metaTables: RealtimeTable[] = ['campaigns'];
+      unsubMeta = metaTables.map((table) =>
+        subscribeToRealtimeTable(table, () => {
+          void refreshStorefront();
+        })
+      );
+    });
 
     const handleResume = () => {
       forceReconnectRealtime();
@@ -305,6 +313,7 @@ export default function App() {
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      active = false;
       unsubStatus();
       unsubLocal();
       unsubProducts();

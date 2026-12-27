@@ -156,6 +156,30 @@ async function startServer() {
     next();
   });
 
+  // Public runtime Supabase config (publishable/anon key only — never exposes secret key)
+  app.get('/api/public-config', (_req: Request, res: Response) => {
+    const rawUrl = (
+      process.env.VITE_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      ''
+    )
+      .trim()
+      .replace(/\/rest\/v1\/?$/i, '')
+      .replace(/\/+$/, '');
+    const rawKey = (
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      ''
+    ).trim();
+    const safeKey = rawKey.startsWith('sb_secret_') ? '' : rawKey;
+    res.json({
+      supabaseUrl: rawUrl,
+      supabasePublishableKey: safeKey,
+    });
+  });
+
   // Public Storefront Payload (settings + products + campaigns)
   app.get('/api/storefront', async (_req: Request, res: Response) => {
     try {

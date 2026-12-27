@@ -463,16 +463,14 @@ export function forceReconnectRealtime(): void {
   emitConnectionState();
 }
 
+export const ACTIVE_REALTIME_TABLES: RealtimeTable[] = [
+  'products',
+  'campaigns',
+];
+
 export function subscribeToStorefrontChanges(onUpdate: () => void): () => void {
   const unsubLocal = subscribeToLocalSync(onUpdate);
-  const tables: RealtimeTable[] = [
-    'products',
-    'categories',
-    'banners',
-    'site_settings',
-    'campaigns',
-  ];
-  const unsubs = tables.map((table) =>
+  const unsubs = ACTIVE_REALTIME_TABLES.map((table) =>
     subscribeToRealtimeTable(table, () => onUpdate())
   );
 

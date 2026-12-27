@@ -279,12 +279,7 @@ export default function App() {
       setHasLoadedStorefront(true);
     });
 
-    const metaTables: RealtimeTable[] = [
-      'categories',
-      'banners',
-      'site_settings',
-      'campaigns',
-    ];
+    const metaTables: RealtimeTable[] = ['campaigns'];
     const unsubMeta = metaTables.map((table) =>
       subscribeToRealtimeTable(table, () => {
         void refreshStorefront();

@@ -7,7 +7,6 @@ import {
   Search,
   Truck,
 } from 'lucide-react';
-import { ORDER_STATUS_OPTIONS } from '../data/storeDefaults';
 import { formatINR, type OrderRecord } from '../utils/storeLogic';
 
 interface OrderTrackingPageProps {
@@ -15,13 +14,25 @@ interface OrderTrackingPageProps {
   onBackToShop: () => void;
 }
 
+const DELIVERY_STAGES = [
+  'Order Confirmed',
+  'Packed at Tuni Store',
+  'Out for Delivery',
+  'Delivered',
+] as const;
+
 function getActiveStageIndex(status: OrderRecord['status']): number {
-  const exact = ORDER_STATUS_OPTIONS.indexOf(
-    status as (typeof ORDER_STATUS_OPTIONS)[number]
-  );
-  if (exact >= 0) return exact;
-  if (status === 'Packed for Dispatch') return 1;
-  if (status === 'Out for Delivery') return 2;
+  const normalized = String(status || '').trim().toLowerCase();
+  if (normalized === 'cancelled') return -1;
+  if (normalized === 'delivered') return 3;
+  if (normalized === 'out for delivery' || normalized === 'shipped') return 2;
+  if (
+    normalized === 'packed at tuni store' ||
+    normalized === 'packed for dispatch' ||
+    normalized === 'packed'
+  ) {
+    return 1;
+  }
   return 0;
 }
 
@@ -222,29 +233,35 @@ export function OrderTrackingPage({
                   </div>
 
                   {/* Delivery Progress Strip */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    {ORDER_STATUS_OPTIONS.map((stage, idx) => {
-                      const completed = idx <= activeIdx;
-                      const current = idx === activeIdx;
-                      return (
-                        <div
-                          key={stage}
-                          className={`p-3 border text-xs ${
-                            current
-                              ? 'bg-[#F6F6F6] border-[#17795E] text-[#222222] font-bold'
-                              : completed
-                              ? 'bg-[#FAFAFA] border-[#17795E]/40 text-[#222222]'
-                              : 'bg-white border-[#EAEAEA] text-[#777777]'
-                          }`}
-                        >
-                          <div className="text-[10px] uppercase tracking-wider text-[#17795E] font-bold mb-0.5">
-                            Step 0{idx + 1}
+                  {activeIdx === -1 ? (
+                    <div className="p-4 border border-red-200 bg-red-50 text-xs font-semibold text-red-700">
+                      This order has been cancelled. Contact our Tuni store if you have any questions.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                      {DELIVERY_STAGES.map((stage, idx) => {
+                        const completed = idx <= activeIdx;
+                        const current = idx === activeIdx;
+                        return (
+                          <div
+                            key={stage}
+                            className={`p-3 border text-xs ${
+                              current
+                                ? 'bg-[#F6F6F6] border-[#17795E] text-[#222222] font-bold'
+                                : completed
+                                ? 'bg-[#FAFAFA] border-[#17795E]/40 text-[#222222]'
+                                : 'bg-white border-[#EAEAEA] text-[#777777]'
+                            }`}
+                          >
+                            <div className="text-[10px] uppercase tracking-wider text-[#17795E] font-bold mb-0.5">
+                              Step 0{idx + 1}
+                            </div>
+                            {stage}
                           </div>
-                          {stage}
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
                     {/* Delivery Address */}
